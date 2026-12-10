@@ -1,0 +1,141 @@
+# Reusable Nx CI: lint, typecheck, test and build the projects a change
+# affects, in one job.
+#
+# WHAT RUNS. On a pull request, `nx affected` against the pull request's base,
+# for every target in `targets`; a project without one of them skips it. On
+# any other event (a push to the default branch, a schedule, a run by hand),
+# every project, through the Nx cache, so the default branch keeps a complete
+# cache for pull requests to read.
+#
+# THE NX CACHE IS SAVED ONLY ON THE DEFAULT BRANCH. A pull request can read the
+# default branch's cache entries but not another pull request's, so an entry a
+# pull request saves serves only that pull request's later pushes, and holds a
+# share of the repository's 10 GB cache budget until it is evicted. Call this
+# on a push to the default branch too, or pull requests start cold.
+#
+# A JOB WITH STEPS OF ITS OWN between these (a guard script, a Storybook build)
+# uses actions/setup-nx directly, which this workflow is built on. A reusable
+# workflow cannot take steps as input, and a second job for them pays another
+# runner start, checkout and install on every run.
+#
+# NEW CHECKS ARRIVE AS INPUTS THAT ARE OFF BY DEFAULT, so a caller pinned to an
+# older commit is unaffected and a newer one opts in.
+#
+# The check is named "<caller's job name> / Nx".
+name: Nx CI (reusable)
+
+on:
+  workflow_call:
+    inputs:
+      targets:
+        description: "Nx targets to run, separated by spaces, e.g. 'lint typecheck test build'."
+        required: false
+        type: string
+        default: lint typecheck test build
+      runner:
+        description: "Runner label. ARM costs less than x64 for the same cores."
+        required: false
+        type: string
+        default: ubuntu-24.04-arm
+      timeout-minutes:
+        description: "The job's time limit."
+        required: false
+        type: number
+        default: 30
+      node-version-file:
+        description: "The file that names the Node version."
+        required: false
+        type: string
+        default: .nvmrc
+      dependency-cache:
+        description: "'npm' (npm's download cache, `npm ci` on every run) or 'node-modules' (node_modules cached, `npm ci` only on a miss)."
+        required: false
+        type: string
+        default: npm
+      parallel:
+        description: "How many Nx tasks run at once."
+        required: false
+        type: number
+        default: 3
+      env:
+        description: "Extra environment for the targets, one NAME=value per line, such as the public settings a build reads. Not for secrets: the value is part of the caller's workflow file."
+        required: false
+        type: string
+        default: ''
+
+permissions:
+  contents: read
+
+jobs:
+  nx:
+    name: Nx
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: ${{ inputs.timeout-minutes }}
+    steps:
+      # A pull request's merge commit, actions/checkout's default: diffed
+      # against the base's tip it yields exactly the pull request's change.
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 1
+
+      - name: Set up the Nx workspace
+        id: nx
+        uses: monkilabs/.github/actions/setup-nx@08daa460be34b7aee1352b59f37b7e2d1f95cd0f # feat/reusable-nx-ci
+        with:
+          node-version-file: ${{ inputs.node-version-file }}
+          dependency-cache: ${{ inputs.dependency-cache }}
+          nx-cache-key-prefix: nx-ci
+
+      # Each line is checked before it reaches GITHUB_ENV, so a stray line
+      # cannot open a multi-line value (NAME<<DELIMITER) that swallows the rest.
+      - name: Add the caller's environment
+        if: inputs.env != ''
+        shell: bash
+        env:
+          EXTRA_ENV: ${{ inputs.env }}
+        run: |
+          n=0
+          while IFS= read -r line || [ -n "$line" ]; do
+            n=$((n + 1))
+            if [ -z "${line//[[:space:]]/}" ]; then continue; fi
+            if [[ ! $line =~ ^[A-Za-z_][A-Za-z0-9_]*= ]]; then
+              echo "::error::Line $n of the env input is not NAME=value."
+              exit 1
+            fi
+            printf '%s\n' "$line" >> "$GITHUB_ENV"
+            echo "Set ${line%%=*}"
+          done <<< "$EXTRA_ENV"
+
+      - name: Run the targets
+        shell: bash
+        env:
+          TARGETS: ${{ inputs.targets }}
+          PARALLEL: ${{ inputs.parallel }}
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          read -ra targets <<< "$TARGETS"
+          if [ "${#targets[@]}" -eq 0 ]; then
+            echo "::error::The targets input is empty, so there is nothing to check."
+            exit 1
+          fi
+          if [ -n "$BASE_REF" ]; then
+            echo "Affected projects against origin/${BASE_REF}: ${targets[*]}" | tee -a "$GITHUB_STEP_SUMMARY"
+            npx nx affected -t "${targets[@]}" --base="origin/${BASE_REF}" --head=HEAD --parallel="$PARALLEL"
+          else
+            echo "Every project: ${targets[*]}" | tee -a "$GITHUB_STEP_SUMMARY"
+            npx nx run-many -t "${targets[@]}" --parallel="$PARALLEL"
+          fi
+
+      # After a failure too: Nx caches only the tasks that passed, and those
+      # are still worth keeping.
+      - name: Save the Nx cache
+        if: >-
+          ${{ !cancelled() && steps.nx.outputs.nx-cache-key != ''
+          && github.ref == format('refs/heads/{0}', github.event.repository.default_branch || 'main') }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            .nx/cache
+            .nx/workspace-data
+          key: ${{ steps.nx.outputs.nx-cache-key }}

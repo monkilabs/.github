@@ -13,9 +13,63 @@ uses: monkilabs/.github/actions/setup-nx@<40-character SHA> # v1.0.0
 
 | Name | Kind | What it does |
 | --- | --- | --- |
+| [`nx-ci.yml`](#nx-ciyml) | reusable workflow | Lints, typechecks, tests and builds the Nx projects a change affects |
 | [`setup-nx`](#setup-nx) | composite action | Base branch, Node, npm dependencies and the Nx cache for a CI job |
+| [`pin-check.yml`](#pin-checkyml) | reusable workflow | Fails when an action is not pinned to a commit SHA with a version comment |
+| [`docker-check.yml`](#docker-checkyml) | reusable workflow | Builds a Dockerfile on a pull request, pushing nothing |
 | `notify-webhook` | composite action | Posts a message to a webhook; see the header of `actions/notify-webhook/action.yml` |
 | `secret-scan.yml` | reusable workflow | Scans commits for secrets; see the header of `.github/workflows/secret-scan.yml` |
+
+## nx-ci.yml
+
+`.github/workflows/nx-ci.yml`. One job, `Nx`. On a pull request it runs
+`nx affected` against the pull request's base for each target; on any other
+event it runs every project. It saves the Nx cache on the default branch only,
+which every pull request can read, so call it on pushes to the default branch
+too. Built on [`setup-nx`](#setup-nx); a job that needs steps of its own
+between the targets uses that action instead.
+
+Inputs:
+
+| Input | Default | Meaning |
+| --- | --- | --- |
+| `targets` | `lint typecheck test build` | Nx targets, separated by spaces. A project without one skips it. |
+| `runner` | `ubuntu-24.04-arm` | Runner label. |
+| `timeout-minutes` | `30` | The job's time limit. |
+| `node-version-file` | `.nvmrc` | The file that names the Node version. |
+| `dependency-cache` | `npm` | `npm` or `node-modules`, as in `setup-nx`. |
+| `parallel` | `3` | How many Nx tasks run at once. |
+| `env` | empty | Extra environment for the targets, one `NAME=value` per line. Not for secrets. |
+
+Secrets: none. Permissions: `contents: read`. The check is named
+`<your job's name> / Nx`. Concurrency and draft pull requests are yours to
+handle, as below.
+
+```yaml
+name: CI
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+  push:
+    branches: [main]
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  nx:
+    name: CI
+    if: github.event.pull_request.draft != true
+    uses: monkilabs/.github/.github/workflows/nx-ci.yml@<sha> # v1.0.0
+    with:
+      env: |
+        NEXT_PUBLIC_SITE_URL=https://example.com
+```
 
 ## setup-nx
 
@@ -76,4 +130,78 @@ jobs:
             .nx/cache
             .nx/workspace-data
           key: ${{ steps.nx.outputs.nx-cache-key }}
+```
+
+## pin-check.yml
+
+`.github/workflows/pin-check.yml`. Fails when a `uses:` line under your
+`.github/` names an action or a reusable workflow by anything but a full
+commit SHA, or when the comment after the SHA does not start with a version.
+Local actions (`./...`) and Docker images (`docker://...`) are skipped. One
+job on `ubuntu-slim`, `Actions pinned to commit SHAs`.
+
+Inputs:
+
+| Input | Default | Meaning |
+| --- | --- | --- |
+| `path` | `.github` | The directory to scan. |
+| `comment-pattern` | `v[0-9]+\.[0-9]+\.[0-9]+` | POSIX extended regex the comment must match, from its start up to a space or its end. |
+
+Secrets: none. Permissions: `contents: read`.
+
+```yaml
+jobs:
+  pins:
+    uses: monkilabs/.github/.github/workflows/pin-check.yml@<sha> # v1.0.0
+    with:
+      # Also accept a pin of a repository that has no release yet, by branch
+      # and date: `# main 2026-12-10`.
+      comment-pattern: 'v[0-9]+\.[0-9]+\.[0-9]+|main [0-9]{4}-[0-9]{2}-[0-9]{2}'
+```
+
+## docker-check.yml
+
+`.github/workflows/docker-check.yml`. Builds a Dockerfile with Buildx and
+pushes nothing: the image goes to the build cache only, and the layers to the
+GitHub Actions cache. No registry credentials. Trigger it on the pull requests
+that can change the image, with `paths`. One job, `Build <file>`.
+
+Inputs:
+
+| Input | Default | Meaning |
+| --- | --- | --- |
+| `file` | `Dockerfile` | The Dockerfile. |
+| `context` | `.` | The build context. |
+| `target` | empty | The stage to build; empty builds the last. |
+| `build-args` | empty | One `NAME=value` per line. Not for secrets: they stay in the image's history. |
+| `runner` | `ubuntu-24.04` | Runner label, which sets the architecture. |
+| `timeout-minutes` | `20` | The job's time limit. |
+| `cache-scope` | from `file` | GitHub Actions cache scope. Give each build of one Dockerfile with different build-args its own. |
+| `cache-mode` | `min` | `min` caches the final stage's layers, `max` every stage's. |
+
+Secrets: none. Permissions: `contents: read`.
+
+```yaml
+name: Docker build check
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+    paths:
+      - 'apps/web/**'
+      - '.dockerignore'
+      - 'package-lock.json'
+      - '.github/workflows/docker-check.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  web:
+    if: github.event.pull_request.draft == false
+    uses: monkilabs/.github/.github/workflows/docker-check.yml@<sha> # v1.0.0
+    with:
+      file: apps/web/Dockerfile
+      build-args: |
+        NEXT_PUBLIC_SITE_URL=https://example.com
 ```
