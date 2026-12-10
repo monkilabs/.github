@@ -1,0 +1,44 @@
+# Posts a message to a webhook, such as a chat bridge that forwards to a channel.
+#
+# Why a step and not GitHub's own notice: a scheduled run that fails emails one
+# person, the one who last edited its cron line, and only if their settings
+# send Actions failures. A run that must be noticed says so here.
+#
+# An empty URL fails the step: a missing secret must show as a red step, not as
+# a message that silently never left.
+name: Notify a webhook
+description: 'POST {"text": ...} as JSON to a webhook URL, with retries. An empty URL fails the step.'
+
+inputs:
+  webhook-url:
+    description: The webhook URL, from a secret. Empty fails the step, by design.
+    required: true
+  text:
+    description: The message. Plain text; newlines are kept.
+    required: true
+  what:
+    description: What is being sent, for the error when the URL is empty (e.g. `failure alert`).
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - name: Send
+      shell: bash
+      env:
+        WEBHOOK_URL: ${{ inputs.webhook-url }}
+        TEXT: ${{ inputs.text }}
+        WHAT: ${{ inputs.what }}
+      run: |
+        set -euo pipefail
+        if [ -z "${WEBHOOK_URL:-}" ]; then
+          echo "::error::The webhook URL is empty (is its secret set in this repository?); ${WHAT} not delivered."
+          exit 1
+        fi
+        # --retry: a transient 5xx must not lose the message, and a duplicate is
+        # harmless. A 4xx is not retried. Neither curl's errors nor the log show
+        # the URL, and GitHub masks it as a secret besides.
+        jq -n --arg text "$TEXT" '{text: $text}' \
+          | curl --fail-with-body -sS --max-time 30 --retry 3 \
+              -X POST -H 'Content-Type: application/json' \
+              -d @- "$WEBHOOK_URL"
