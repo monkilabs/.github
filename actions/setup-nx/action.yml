@@ -35,9 +35,9 @@ description: 'Fetch the base branch, set up Node and npm dependencies, and resto
 
 inputs:
   base-ref:
-    description: The branch `nx affected` compares with, fetched as origin/<base-ref>. The default branch is fetched too when it differs.
+    description: The branch `nx affected` compares with, fetched as origin/<base-ref>. Defaults to the pull request's base; empty means the default branch. The default branch is fetched too when it differs.
     required: false
-    default: ${{ github.base_ref || github.event.repository.default_branch || 'main' }}
+    default: ${{ github.base_ref }}
   node-version:
     description: A Node version spec, such as `24`. Empty reads node-version-file instead.
     required: false
@@ -56,6 +56,9 @@ inputs:
     default: ''
 
 outputs:
+  default-branch:
+    description: The repository's default branch, from the event or, when the event does not name it (a schedule), from origin.
+    value: ${{ steps.fetch.outputs.default-branch }}
   nx-cache-key:
     description: The key to save the Nx cache under at the end of the job. Empty when nx-cache-key-prefix is empty.
     value: ${{ steps.nx-cache-restore.outputs.cache-primary-key }}
@@ -88,23 +91,37 @@ runs:
     # `git merge-base` finds nothing, and `nx affected` falls back to diffing
     # the two trees: never fewer projects, sometimes more. A full checkout is
     # fetched in full, so merge-base keeps working there.
+    #
+    # The default branch comes from the event, and from origin when the event
+    # does not name it: a schedule's payload has no repository, and a guess of
+    # `main` would be wrong for a repository whose default is another branch.
+    # `depth` is a string, not an array: an empty array under `set -u` is an
+    # error in the bash 3.2 of macOS runners.
     - name: Fetch the base branch
+      id: fetch
       shell: bash
       env:
         BASE_REF: ${{ inputs.base-ref }}
-        DEFAULT_BRANCH: ${{ github.event.repository.default_branch || 'main' }}
+        DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
       run: |
         set -euo pipefail
-        if [ -z "$BASE_REF" ]; then
-          echo "::error::base-ref is empty."
+        default=$DEFAULT_BRANCH
+        if [ -z "$default" ]; then
+          default=$(git ls-remote --symref origin HEAD | sed -n 's|^ref: refs/heads/\(.*\)[[:space:]]HEAD$|\1|p')
+        fi
+        if [ -z "$default" ]; then
+          echo "::error::Could not learn the default branch, from the event or from origin."
           exit 1
         fi
-        depth=()
-        if [ "$(git rev-parse --is-shallow-repository)" = true ]; then depth=(--depth=1); fi
-        git fetch --no-tags "${depth[@]}" origin "+${BASE_REF}:refs/remotes/origin/${BASE_REF}"
-        if [ "$BASE_REF" != "$DEFAULT_BRANCH" ]; then
-          git fetch --no-tags "${depth[@]}" origin "+${DEFAULT_BRANCH}:refs/remotes/origin/${DEFAULT_BRANCH}"
+        base=${BASE_REF:-$default}
+        depth=
+        if [ "$(git rev-parse --is-shallow-repository)" = true ]; then depth=--depth=1; fi
+        git fetch --no-tags ${depth:+"$depth"} origin "+${base}:refs/remotes/origin/${base}"
+        if [ "$base" != "$default" ]; then
+          git fetch --no-tags ${depth:+"$depth"} origin "+${default}:refs/remotes/origin/${default}"
         fi
+        echo "default-branch=$default" >> "$GITHUB_OUTPUT"
+        echo "Fetched origin/${base}; the default branch is ${default}."
 
     # In the environment rather than nx.json, so local development keeps Nx's
     # shared location (one cache across worktrees). CI is the one place that
