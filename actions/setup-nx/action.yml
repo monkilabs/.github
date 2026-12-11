@@ -1,0 +1,294 @@
+# Sets up an Nx workspace for a CI job: the base branch that `nx affected`
+# compares with, Node, npm dependencies, and the Nx cache restored into the
+# checkout. The reusable Nx CI workflow is built on it, and a caller whose job
+# runs its own steps around the Nx targets uses it directly.
+#
+# The steps around the Nx cache each answer a failure that stayed green:
+#
+#   - Nx 23 moved its cache out of the workspace, to ~/.nx/<hash>/. A cache
+#     step that saves `.nx/cache` then saves nothing and only warns, and every
+#     run rebuilds. This pins the cache into the checkout and asks Nx where it
+#     resolved it.
+#   - `.nx/cache` holds the task outputs and `.nx/workspace-data` the index of
+#     what they are. Restored without its index, the cache is "Unrecognized
+#     Cache Artifacts" to Nx, and it rebuilds.
+#   - `.nx/workspace-data` also holds the project graph, which can describe an
+#     older checkout. Nx then misses import edges and `nx affected` selects too
+#     little. Only the index is kept.
+#   - Nx names the index for the machine id, and the hosted ARM image rotates
+#     between machine ids, so about half of the warm runs opened an empty index
+#     and missed every task. The restored index is renamed for this runner.
+#
+# SAVING IS THE CALLER'S. A composite action has no post step of its own, and
+# when to save (on the default branch only, or on every run) is the caller's
+# policy. Save both paths under the `nx-cache-key` output, as the last step:
+#
+#   - uses: actions/cache/save@<sha>
+#     if: ${{ !cancelled() && steps.nx.outputs.nx-cache-key != '' }}
+#     with:
+#       path: |
+#         .nx/cache
+#         .nx/workspace-data
+#       key: ${{ steps.nx.outputs.nx-cache-key }}
+name: Set up an Nx workspace
+description: 'Fetch the base branch, set up Node and npm dependencies, and restore the Nx cache into the checkout. Check out first; save the Nx cache last.'
+
+inputs:
+  base-ref:
+    description: The branch `nx affected` compares with, fetched as origin/<base-ref>. Defaults to the pull request's base; empty means the default branch. The default branch is fetched too when it differs.
+    required: false
+    default: ${{ github.base_ref }}
+  node-version:
+    description: A Node version spec, such as `24`. Empty reads node-version-file instead.
+    required: false
+    default: ''
+  node-version-file:
+    description: The file that names the Node version, read when node-version is empty.
+    required: false
+    default: .nvmrc
+  dependency-cache:
+    description: "'npm' caches npm's download cache and runs `npm ci` on every run. 'node-modules' caches node_modules itself, keyed by runner, Node major and package-lock.json, and runs `npm ci` only on a miss."
+    required: false
+    default: npm
+  nx-cache-key-prefix:
+    description: The Nx cache key's prefix. Empty restores no Nx cache. Give each job its own, so one job never restores another's.
+    required: false
+    default: ''
+
+outputs:
+  default-branch:
+    description: The repository's default branch, from the event or, when the event does not name it (a schedule), from origin.
+    value: ${{ steps.fetch.outputs.default-branch }}
+  nx-cache-key:
+    description: The key to save the Nx cache under at the end of the job. Empty when nx-cache-key-prefix is empty.
+    value: ${{ steps.nx-cache-restore.outputs.cache-primary-key }}
+
+runs:
+  using: composite
+  steps:
+    - name: Check the inputs
+      shell: bash
+      env:
+        DEPENDENCY_CACHE: ${{ inputs.dependency-cache }}
+      run: |
+        case "$DEPENDENCY_CACHE" in
+          npm | node-modules) ;;
+          *)
+            echo "::error::dependency-cache must be 'npm' or 'node-modules', got '$DEPENDENCY_CACHE'."
+            exit 1
+            ;;
+        esac
+
+    # `+` forces the remote-tracking ref. On a push, actions/checkout has
+    # already set origin/<branch> to the run's own commit; if the branch moved
+    # while the run was queued, a shallow fetch cannot prove the new tip
+    # descends from it and rejects the update as non-fast-forward.
+    #
+    # The default branch as well, when the base is another branch (a stacked
+    # pull request): a caller's `nx affected` usually compares with it.
+    #
+    # A shallow checkout stays shallow. HEAD then becomes a shallow boundary,
+    # `git merge-base` finds nothing, and `nx affected` falls back to diffing
+    # the two trees: never fewer projects, sometimes more. A full checkout is
+    # fetched in full, so merge-base keeps working there.
+    #
+    # The default branch comes from the event, and from origin when the event
+    # does not name it: a schedule's payload has no repository, and a guess of
+    # `main` would be wrong for a repository whose default is another branch.
+    # `depth` is a string, not an array: an empty array under `set -u` is an
+    # error in the bash 3.2 of macOS runners.
+    - name: Fetch the base branch
+      id: fetch
+      shell: bash
+      env:
+        BASE_REF: ${{ inputs.base-ref }}
+        DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+      run: |
+        set -euo pipefail
+        default=$DEFAULT_BRANCH
+        if [ -z "$default" ]; then
+          default=$(git ls-remote --symref origin HEAD | sed -n 's|^ref: refs/heads/\(.*\)[[:space:]]HEAD$|\1|p')
+        fi
+        if [ -z "$default" ]; then
+          echo "::error::Could not learn the default branch, from the event or from origin."
+          exit 1
+        fi
+        base=${BASE_REF:-$default}
+        depth=
+        if [ "$(git rev-parse --is-shallow-repository)" = true ]; then depth=--depth=1; fi
+        git fetch --no-tags ${depth:+"$depth"} origin "+${base}:refs/remotes/origin/${base}"
+        if [ "$base" != "$default" ]; then
+          git fetch --no-tags ${depth:+"$depth"} origin "+${default}:refs/remotes/origin/${default}"
+        fi
+        echo "default-branch=$default" >> "$GITHUB_OUTPUT"
+        echo "Fetched origin/${base}; the default branch is ${default}."
+
+    # In the environment rather than nx.json, so local development keeps Nx's
+    # shared location (one cache across worktrees). CI is the one place that
+    # needs the cache inside the checkout: the checkout is what actions/cache
+    # carries between runs.
+    - name: Pin the Nx cache into the checkout
+      shell: bash
+      run: echo "NX_CACHE_DIRECTORY=$GITHUB_WORKSPACE/.nx/cache" >> "$GITHUB_ENV"
+
+    # One of the two, never both: setup-node warns when both are set, and uses
+    # node-version.
+    - name: Setup Node.js
+      id: node
+      uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+      with:
+        node-version: ${{ inputs.node-version }}
+        node-version-file: ${{ inputs.node-version == '' && inputs.node-version-file || '' }}
+        cache: ${{ inputs.dependency-cache == 'npm' && 'npm' || '' }}
+        # With node_modules cached, npm's download cache would be a second copy
+        # of the same packages, restored on every run and read only on a miss.
+        package-manager-cache: ${{ inputs.dependency-cache == 'npm' }}
+
+    # The major, not the full version: native modules are built against Node's
+    # ABI, which changes with the major, so a patch release keeps the cache.
+    - name: Read the Node major
+      id: node-major
+      if: inputs.dependency-cache == 'node-modules'
+      shell: bash
+      env:
+        NODE_VERSION: ${{ steps.node.outputs.node-version }}
+      run: |
+        major=${NODE_VERSION#v}
+        major=${major%%.*}
+        case "$major" in
+          '' | *[!0-9]*)
+            echo "::error::Could not read a Node major from setup-node's version '$NODE_VERSION'."
+            exit 1
+            ;;
+        esac
+        echo "major=$major" >> "$GITHUB_OUTPUT"
+
+    # Exact match only: a partial restore of node_modules can carry native
+    # binaries (esbuild, sharp) that do not match this install. On a miss the
+    # next step runs `npm ci` and this action's post step saves the result.
+    - name: Cache node_modules
+      id: node-modules-cache
+      if: inputs.dependency-cache == 'node-modules'
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: node_modules
+        key: node-modules-${{ runner.os }}-${{ runner.arch }}-node${{ steps.node-major.outputs.major }}-${{ hashFiles('package-lock.json') }}
+
+    - name: Install dependencies
+      if: inputs.dependency-cache == 'npm' || steps.node-modules-cache.outputs.cache-hit != 'true'
+      shell: bash
+      run: npm ci
+
+    # Both paths, always: see the header. The key ends in the run id because a
+    # cache entry is immutable, so a fixed key could never be refreshed. The
+    # restore keys take this ref's newest entry first, then any entry this ref
+    # can read (its own, and the default branch's). The runner's architecture
+    # is in the key because task outputs can hold native binaries.
+    - name: Restore Nx cache
+      id: nx-cache-restore
+      if: inputs.nx-cache-key-prefix != ''
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: |
+          .nx/cache
+          .nx/workspace-data
+        key: ${{ inputs.nx-cache-key-prefix }}-${{ runner.os }}-${{ runner.arch }}-${{ github.event.pull_request.number || github.ref_name }}-${{ github.run_id }}
+        restore-keys: |
+          ${{ inputs.nx-cache-key-prefix }}-${{ runner.os }}-${{ runner.arch }}-${{ github.event.pull_request.number || github.ref_name }}-
+          ${{ inputs.nx-cache-key-prefix }}-${{ runner.os }}-${{ runner.arch }}-
+
+    # Asks Nx for its resolved `cacheDir` and fails when it is not the path
+    # above. That is the invariant the cache steps depend on; checking that
+    # `.nx/cache` exists would be a proxy, and a false alarm on a run with no
+    # cacheable work. It also prints the machine id and the restored index,
+    # which is how the rotating machine id was found.
+    - name: Verify Nx agrees where its cache lives
+      shell: bash
+      run: |
+        set -euo pipefail
+        resolved=$(node -e "console.log(require('nx/src/utils/cache-directory').cacheDir)")
+        expected="$GITHUB_WORKSPACE/.nx/cache"
+        if [ "$resolved" != "$expected" ]; then
+          echo "::error::Nx resolved its cache to '$resolved', but CI caches '$expected'." \
+               "Nothing would be saved and every run would rebuild from scratch." >&2
+          exit 1
+        fi
+        echo "Nx cache dir: $resolved"
+        echo "machine-id:   $(cat /etc/machine-id 2>/dev/null || echo '<none>')"
+        echo "restored index:"
+        ls -la .nx/workspace-data/ 2>/dev/null || echo "  <absent: first run on this key>"
+
+    # Nx reuses a cached file map while a file's content is unchanged, and
+    # rebuilds it when a project disappears, or when Nx, a plugin, a path
+    # mapping or the lockfile changes, but not when a project appears. A run in
+    # which a library is briefly not a project therefore caches every importer
+    # without its edge to it, and each later run restores that map: `nx
+    # affected` then leaves out the library's dependents, and stays green.
+    #
+    # Everything but the index goes. An allow-list, so a graph cache a later Nx
+    # adds goes too. Nx rebuilds the graph from this checkout on its first
+    # command, in well under a second.
+    - name: Discard the restored project graph
+      shell: bash
+      run: |
+        set -euo pipefail
+        data="$GITHUB_WORKSPACE/.nx/workspace-data"
+        if [ ! -d "$data" ]; then
+          echo "Nothing restored under .nx/workspace-data."
+          exit 0
+        fi
+        echo "Discarded (Nx rebuilds these from this checkout):"
+        find "$data" -mindepth 1 -maxdepth 1 \
+          ! -name '*.db' ! -name '*.db-wal' ! -name '*.db-shm' \
+          -print -exec rm -rf {} +
+        echo "Kept (the task-cache index):"
+        ls -la "$data"
+
+    # Nx opens only the index named for its own machine (`<machine-id>-v<N>.db`).
+    # The name comes from Nx itself, as the file it creates in an empty
+    # directory, so neither the id source nor the schema suffix is guessed, and
+    # only an index of the same schema is adopted. The newest wins, because an
+    # entry can hold one index per runner. This trusts nothing new: the index
+    # arrives in the same cache entry as the outputs it describes.
+    - name: Adopt the restored index under this runner's name
+      shell: bash
+      run: |
+        set -euo pipefail
+        data="$GITHUB_WORKSPACE/.nx/workspace-data"
+        if [ ! -d "$data" ]; then
+          echo "Nothing restored under .nx/workspace-data."
+          exit 0
+        fi
+        ours=$(node -e "
+          const fs = require('fs'), os = require('os'), path = require('path');
+          const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'nx-index-'));
+          require('nx/src/utils/db-connection').getDbConnection({ directory: dir });
+          console.log(fs.readdirSync(dir).find((f) => f.endsWith('.db')) ?? '');
+          fs.rmSync(dir, { recursive: true, force: true });
+        " | tail -n 1) || ours=''
+        case "$ours" in
+          ?*-v[0-9]*.db) ;;
+          *)
+            echo "::warning::Could not learn this runner's Nx index name (got '$ours')." \
+                 "The restored index stays as it is, so a run on another machine id rebuilds."
+            exit 0
+            ;;
+        esac
+        schema="-${ours##*-}"
+        newest=$(ls -t "$data"/*"$schema" 2> /dev/null | head -n 1 || true)
+        keep=$(basename "${newest:-none}")
+        # Everything else goes first, its write-ahead log included: a WAL
+        # replayed onto a different database file corrupts it.
+        find "$data" -maxdepth 1 -name '*.db*' \
+          ! -name "$keep" ! -name "$keep-wal" ! -name "$keep-shm" \
+          -print -delete | sed 's|.*/|Dropped |'
+        if [ -z "$newest" ]; then
+          echo "No restored index for this schema ($schema); Nx starts $ours."
+        elif [ "$keep" = "$ours" ]; then
+          echo "The restored index is already this runner's: $ours."
+        else
+          for companion in '' -wal -shm; do
+            if [ -e "$newest$companion" ]; then mv "$newest$companion" "$data/$ours$companion"; fi
+          done
+          echo "Adopted $keep as $ours."
+        fi

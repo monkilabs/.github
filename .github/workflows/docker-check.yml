@@ -1,0 +1,124 @@
+# Reusable Docker build check: builds the caller's Dockerfile with Buildx on a
+# pull request, pushes nothing, and keeps the layers in the GitHub Actions
+# cache.
+#
+# WHY. A Dockerfile is otherwise built only when a release or a deploy builds
+# the image, so a change that breaks it merges green and fails there. This
+# builds it on the pull request that changes it.
+#
+# It holds no registry credentials and needs none: the image goes to the build
+# cache and nowhere else (`type=cacheonly`). The checkout keeps no token in
+# .git/config either, so a `COPY . .` cannot carry one into a layer. The
+# caller decides when it runs, with `paths` on its pull_request trigger: the
+# Dockerfile, .dockerignore, the lockfile and the sources the image copies.
+#
+# THE CACHE. Entries saved on a pull request are readable by that pull request
+# only. `cache-mode: min`, the default, keeps the final stage's layers, which
+# keeps this check small in the repository's 10 GB cache budget. `max` keeps
+# every stage, so a dependency install in an earlier stage is cached too, in a
+# much larger entry. One scope per Dockerfile by default, so two images do not
+# evict each other's layers; give builds of one Dockerfile with different
+# build-args a `cache-scope` each.
+#
+# The architecture is the runner's: x64 by default, because most images run on
+# x64 hosts, and a build for another architecture would need emulation.
+name: Docker build check (reusable)
+
+on:
+  workflow_call:
+    inputs:
+      file:
+        description: "The Dockerfile, relative to the repository root."
+        required: false
+        type: string
+        default: Dockerfile
+      context:
+        description: "The build context."
+        required: false
+        type: string
+        default: .
+      target:
+        description: "The stage to build. Empty builds the last one."
+        required: false
+        type: string
+        default: ''
+      build-args:
+        description: "Build arguments, one NAME=value per line. Not for secrets: build arguments are kept in the image's history."
+        required: false
+        type: string
+        default: ''
+      runner:
+        description: "Runner label, which sets the image's architecture. ubuntu-24.04-arm builds for ARM."
+        required: false
+        type: string
+        default: ubuntu-24.04
+      timeout-minutes:
+        description: "The job's time limit."
+        required: false
+        type: number
+        default: 20
+      cache-scope:
+        description: "The GitHub Actions cache scope for the layers. Empty derives one from the Dockerfile's path."
+        required: false
+        type: string
+        default: ''
+      cache-mode:
+        description: "'min' caches the final stage's layers; 'max' caches every stage's."
+        required: false
+        type: string
+        default: min
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build ${{ inputs.file }}
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: ${{ inputs.timeout-minutes }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Check the inputs
+        id: cache
+        shell: bash
+        env:
+          FILE: ${{ inputs.file }}
+          SCOPE: ${{ inputs.cache-scope }}
+          MODE: ${{ inputs.cache-mode }}
+        run: |
+          if [ ! -f "$FILE" ]; then
+            echo "::error::$FILE is not a file in this repository."
+            exit 1
+          fi
+          case "$MODE" in
+            min | max) ;;
+            *)
+              echo "::error::cache-mode must be 'min' or 'max', got '$MODE'."
+              exit 1
+              ;;
+          esac
+          if [ -z "$SCOPE" ]; then
+            SCOPE="docker-check-$(printf '%s' "$FILE" | tr -c 'A-Za-z0-9._-' '-')"
+          fi
+          echo "scope=$SCOPE" >> "$GITHUB_OUTPUT"
+          echo "Cache scope: $SCOPE ($MODE)"
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Build
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: ${{ inputs.context }}
+          file: ${{ inputs.file }}
+          target: ${{ inputs.target }}
+          build-args: ${{ inputs.build-args }}
+          push: false
+          outputs: type=cacheonly
+          cache-from: type=gha,scope=${{ steps.cache.outputs.scope }}
+          cache-to: type=gha,mode=${{ inputs.cache-mode }},scope=${{ steps.cache.outputs.scope }}

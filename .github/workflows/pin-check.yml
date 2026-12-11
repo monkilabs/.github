@@ -1,0 +1,118 @@
+# Reusable check that every action and reusable workflow a repository calls is
+# pinned to a commit SHA, with the version it stands for in a comment.
+#
+# WHY. A tag can move: whoever controls an action's repository can point `v4`
+# at new code, and every workflow that names `@v4` runs that code on its next
+# run, with the workflow's token and secrets. A commit SHA cannot move. The
+# comment keeps the pin readable, and Dependabot updates the SHA and the
+# comment together.
+#
+# WHAT IT CHECKS. Every `uses:` line in the YAML files under `path` (the
+# caller's .github/ by default, so workflows and composite actions alike)
+# names `owner/repo[/path]@<40 hex characters>`, followed by a comment that
+# starts with a version: `# v1.2.3` by default, or what `comment-pattern`
+# allows. Local actions and workflows (`./...`) travel with the checkout, and
+# Docker images (`docker://...`) are not GitHub refs, so both are skipped.
+#
+# A text scan, so it needs no parser and no dependency. It reads the lines
+# whose first word is `uses:` or `- uses:`. It does not see a quoted key
+# (`"uses":`) or a flow mapping (`- { uses: ... }`); write those as plain
+# keys. It does read such a line inside a `run:` body, a heredoc say, and
+# holds it to the same rule: a false alarm there is a failure, never a pass.
+# It fails when it finds no remote `uses:` line at all, because a repository
+# that calls this check has at least that one, and a scan that reads nothing
+# must not pass.
+name: Action pin check (reusable)
+
+on:
+  workflow_call:
+    inputs:
+      path:
+        description: "The directory to scan, relative to the repository root."
+        required: false
+        type: string
+        default: .github
+      comment-pattern:
+        description: "POSIX extended regex that the comment after each SHA must match, from its start up to a space or its end. The default asks for a full version, such as v4.2.1."
+        required: false
+        type: string
+        default: 'v[0-9]+\.[0-9]+\.[0-9]+'
+
+permissions:
+  contents: read
+
+jobs:
+  pins:
+    name: Actions pinned to commit SHAs
+    # ubuntu-slim: 1 vCPU at a fraction of a 2-core runner's price, and this
+    # reads a few files and ends in seconds.
+    runs-on: ubuntu-slim
+    timeout-minutes: 5
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Check every uses line
+        shell: bash
+        env:
+          DIR: ${{ inputs.path }}
+          PATTERN: ${{ inputs.comment-pattern }}
+        run: |
+          if [ ! -d "$DIR" ]; then
+            echo "::error::$DIR is not a directory in this repository."
+            exit 1
+          fi
+          # In variables, so bash reads them as regular expressions rather
+          # than as quoted strings.
+          uses_re='^[[:space:]]*(-[[:space:]]+)?uses:[[:space:]]*(.*)$'
+          value_re="^[\"']?([^\"'[:space:]#]+)[\"']?[[:space:]]*(#[[:space:]]*(.*))?$"
+          pinned_re='^[^@[:space:]]+@[0-9a-f]{40}$'
+          comment_re="^(${PATTERN})([[:space:]]|$)"
+          # A pattern bash cannot compile makes every match return 2, which
+          # an `if` reads as "no problem": refuse it here instead.
+          rc=0
+          [[ v0.0.0 =~ $comment_re ]] || rc=$?
+          if [ "$rc" -eq 2 ]; then
+            echo "::error::comment-pattern '${PATTERN}' is not a valid extended regular expression."
+            exit 1
+          fi
+          remote=0
+          problems=0
+          # Reports at the line being read: `file` and `n` are the loop's.
+          problem() {
+            echo "::error file=$file,line=$n::$1"
+            problems=$((problems + 1))
+          }
+          while IFS= read -r -d '' file; do
+            n=0
+            while IFS= read -r line || [ -n "$line" ]; do
+              n=$((n + 1))
+              [[ $line =~ $uses_re ]] || continue
+              rest=${BASH_REMATCH[2]}
+              if [[ ! $rest =~ $value_re ]]; then
+                problem "Cannot read this uses: line: $rest"
+                continue
+              fi
+              target=${BASH_REMATCH[1]}
+              comment=${BASH_REMATCH[3]}
+              case "$target" in ./* | docker://*) continue ;; esac
+              remote=$((remote + 1))
+              if [[ ! $target =~ $pinned_re ]]; then
+                problem "$target is not pinned to a full commit SHA."
+              elif [[ ! $comment =~ $comment_re ]]; then
+                problem "${target%@*}: the comment after the SHA must start with a version matching '${PATTERN}' (found '${comment:-no comment}')."
+              fi
+            done < "$file"
+          done < <(find "$DIR" -type f \( -name '*.yml' -o -name '*.yaml' \) -print0 | sort -z)
+          if [ "$remote" -eq 0 ]; then
+            echo "::error::Found no remote uses: line under $DIR, not even the one that calls this check, so the scan read nothing."
+            exit 1
+          fi
+          if [ "$problems" -gt 0 ]; then
+            echo "::error::$problems problem(s) in $remote remote uses: line(s) under $DIR."
+            exit 1
+          fi
+          echo "All $remote remote uses: lines under $DIR are pinned to a commit SHA with a version comment."
