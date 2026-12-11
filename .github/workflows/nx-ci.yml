@@ -88,7 +88,7 @@ jobs:
 
       - name: Set up the Nx workspace
         id: nx
-        uses: monkilabs/.github/actions/setup-nx@08daa460be34b7aee1352b59f37b7e2d1f95cd0f # feat/reusable-nx-ci
+        uses: monkilabs/.github/actions/setup-nx@2c3e6aaf94a2b1af6a31cb205401d4997c9c9c5c # monkilabs/.github#7
         with:
           node-version-file: ${{ inputs.node-version-file }}
           dependency-cache: ${{ inputs.dependency-cache }}
@@ -135,11 +135,12 @@ jobs:
           fi
 
       # After a failure too: Nx caches only the tasks that passed, and those
-      # are still worth keeping.
+      # are still worth keeping. The default branch is the one setup-nx
+      # resolved, which a schedule's event does not name.
       - name: Save the Nx cache
         if: >-
           ${{ !cancelled() && steps.nx.outputs.nx-cache-key != ''
-          && github.ref == format('refs/heads/{0}', github.event.repository.default_branch || 'main') }}
+          && github.ref == format('refs/heads/{0}', steps.nx.outputs.default-branch) }}
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
