@@ -4,12 +4,20 @@ Shared GitHub Actions for MonkiLabs repositories: reusable workflows and
 composite actions, so a fix to the CI they share lands once. The organization
 profile is `profile/README.md`.
 
-Pin what you use here by its full commit SHA, with the version or branch it
-stands for in a comment. A tag or a branch can move; a SHA cannot.
+Pin what you use here by its full commit SHA, with its version in a comment,
+which is what [`pin-check.yml`](#pin-checkyml) asks of every pin by default. A
+tag or a branch can move; a SHA cannot.
 
 ```yaml
 uses: monkilabs/.github/actions/setup-nx@<40-character SHA> # v1.0.0
 ```
+
+Until this repository has release tags, the comment names the pull request
+that added what you pin, such as `# monkilabs/.github#7`, and pin-check needs a
+`comment-pattern` that accepts it (see its section).
+
+setup-nx and nx-ci expect the Nx workspace and `package-lock.json` at the
+repository root: neither has a working-directory input.
 
 | Name | Kind | What it does |
 | --- | --- | --- |
@@ -38,6 +46,7 @@ Inputs:
 | `timeout-minutes` | `30` | The job's time limit. |
 | `node-version-file` | `.nvmrc` | The file that names the Node version. |
 | `dependency-cache` | `npm` | `npm` or `node-modules`, as in `setup-nx`. |
+| `cache-key-prefix` | `nx-ci` | The Nx cache key's prefix. Give each call its own when one workflow calls this twice. Empty: no Nx cache. |
 | `parallel` | `3` | How many Nx tasks run at once. |
 | `env` | empty | Extra environment for the targets, one `NAME=value` per line. Not for secrets. |
 
@@ -85,15 +94,16 @@ Inputs:
 
 | Input | Default | Meaning |
 | --- | --- | --- |
-| `base-ref` | the pull request's base, else the default branch | Fetched as `origin/<base-ref>`. The default branch is fetched too when it differs. |
+| `base-ref` | the pull request's base | Fetched as `origin/<base-ref>`. Empty means the default branch, which is fetched too when it differs. |
 | `node-version` | empty | A Node version spec, such as `24`. Wins over `node-version-file`. |
 | `node-version-file` | `.nvmrc` | The file that names the Node version. |
 | `dependency-cache` | `npm` | `npm`: npm's download cache, and `npm ci` on every run. `node-modules`: node_modules itself, keyed by runner, Node major and `package-lock.json`; `npm ci` runs only on a miss. |
 | `nx-cache-key-prefix` | empty | Restores the Nx cache when set. Give each job its own. |
 
-Output: `nx-cache-key`, the key to save the Nx cache under (empty without a
-prefix). Secrets: none. npm only: the action runs `npm ci` and keys on
-`package-lock.json`.
+Outputs: `nx-cache-key`, the key to save the Nx cache under (empty without a
+prefix), and `default-branch`, the repository's default branch, from the event
+or, when the event does not name it (a schedule), from origin. Secrets: none.
+npm only: the action runs `npm ci` and keys on `package-lock.json`.
 
 ```yaml
 jobs:
@@ -114,7 +124,9 @@ jobs:
         with:
           nx-cache-key-prefix: nx-test
 
+      # Pull requests only: github.base_ref is empty on any other event.
       - name: Lint, test and build the affected projects
+        if: github.event_name == 'pull_request'
         env:
           BASE_REF: ${{ github.base_ref }}
         run: npx nx affected -t lint test build --base="origin/$BASE_REF" --head=HEAD
@@ -138,7 +150,9 @@ jobs:
 `.github/` names an action or a reusable workflow by anything but a full
 commit SHA, or when the comment after the SHA does not start with a version.
 Local actions (`./...`) and Docker images (`docker://...`) are skipped. One
-job on `ubuntu-slim`, `Actions pinned to commit SHAs`.
+job on `ubuntu-slim`, `Actions pinned to commit SHAs`. It reads lines whose
+first word is `uses:` or `- uses:`, so it does not see a quoted `"uses":` key
+or a flow mapping, and it does check such a line inside a `run:` body.
 
 Inputs:
 
@@ -154,9 +168,9 @@ jobs:
   pins:
     uses: monkilabs/.github/.github/workflows/pin-check.yml@<sha> # v1.0.0
     with:
-      # Also accept a pin of a repository that has no release yet, by branch
-      # and date: `# main 2026-12-10`.
-      comment-pattern: 'v[0-9]+\.[0-9]+\.[0-9]+|main [0-9]{4}-[0-9]{2}-[0-9]{2}'
+      # Also accept a pin of this repository by the pull request that added
+      # it, until it has release tags: `# monkilabs/.github#7`.
+      comment-pattern: 'v[0-9]+\.[0-9]+\.[0-9]+|monkilabs/\.github#[0-9]+'
 ```
 
 ## docker-check.yml
