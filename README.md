@@ -25,6 +25,10 @@ repository root: neither has a working-directory input.
 | [`setup-nx`](#setup-nx) | composite action | Base branch, Node, npm dependencies and the Nx cache for a CI job |
 | [`pin-check.yml`](#pin-checkyml) | reusable workflow | Fails when an action is not pinned to a commit SHA with a version comment |
 | [`docker-check.yml`](#docker-checkyml) | reusable workflow | Builds a Dockerfile on a pull request, pushing nothing |
+| [`build-web-image`](#build-web-image) | composite action | Builds a web image natively, pushes it to GHCR by digest and signs the digest with keyless cosign |
+| [`deploy-convex`](#deploy-convex) | composite action | Pushes Convex functions with a timeout and gateway-error retries, after an optional plane check |
+| [`deploy-dokku`](#deploy-dokku) | composite action | Verifies an image's signature and deploys it to a Dokku app by digest over SSH |
+| [`smoke-check`](#smoke-check) | composite action | Probes a deployed web app and its Convex backend, and fails naming every problem |
 | `notify-webhook` | composite action | Posts a message to a webhook; see the header of `actions/notify-webhook/action.yml` |
 | `secret-scan.yml` | reusable workflow | Scans commits for secrets; see the header of `.github/workflows/secret-scan.yml` |
 
@@ -218,4 +222,236 @@ jobs:
       file: apps/web/Dockerfile
       build-args: |
         NEXT_PUBLIC_SITE_URL=https://example.com
+```
+
+## The deploy actions
+
+Four composite actions make one release of a web app with a Convex backend on
+Dokku, in this order, each in its own job:
+
+1. [`build-web-image`](#build-web-image) builds the image, pushes it by digest
+   and signs the digest.
+2. [`deploy-convex`](#deploy-convex) pushes the backend's functions. It runs
+   after the build because it is the first step that cannot be undone, so
+   every step that can be retried for free comes first.
+3. [`deploy-dokku`](#deploy-dokku) verifies the signature and deploys the
+   image by its digest.
+4. [`smoke-check`](#smoke-check) probes what now serves.
+
+A step only your app needs (a generated file the build copies, a check of
+your own after the deploy) stays in your workflow, before or after the action.
+Each action's header says what the caller must do first, and its comments say
+why each step is there. The tests in `tests/` run their steps with fake
+commands; see [Tests](#tests).
+
+## build-web-image
+
+`actions/build-web-image`. Builds a Dockerfile with Buildx on a runner of the
+target architecture, pushes it to GHCR, checks the pushed image's
+architecture, and signs the pushed digest with keyless cosign. The layer cache
+lives in GHCR, one ref per scope (`<image-repo>:buildcache-<scope>-<platform>`),
+not in the Actions cache, whose 10 GB it would fill.
+
+Check out first, and put any generated, gitignored file the Dockerfile copies
+in place before this step.
+
+Inputs:
+
+| Input | Default | Meaning |
+| --- | --- | --- |
+| `image-repo` | required | The image repository without a tag, such as `ghcr.io/owner/repo`. |
+| `cache-scope` | required | This build's layer-cache scope, such as `staging` or `production`. |
+| `tags` | required | Tags to push, one per line. The digest is what gets deployed. |
+| `ghcr-username` | required | The ghcr.io user, typically `github.actor`. |
+| `ghcr-token` | required | A token that can push to `image-repo`, typically `secrets.GITHUB_TOKEN`. |
+| `build-args` | empty | One `NAME=value` per line. They stay in the image, so only values that may be public. |
+| `shared-cache-scope` | `staging` | A scope whose cache every other scope also reads. Empty: each reads only its own. |
+| `file` | `./apps/web/Dockerfile` | The Dockerfile. |
+| `context` | `.` | The build context. |
+| `platform` | `linux/amd64` | The target platform. Run the job on a runner of that architecture. |
+| `sign` | `true` | Sign the pushed digest. `deploy-dokku` refuses an unsigned image. |
+
+Outputs: `digest`, the pushed image's digest; deploy that, never a tag.
+Secrets: `ghcr-token` only. Permissions: `contents: read`, `packages: write`,
+and `id-token: write` for keyless signing.
+
+```yaml
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    environment: staging
+    outputs:
+      digest: ${{ steps.image.outputs.digest }}
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+    steps:
+      - uses: actions/checkout@<sha> # v7.0.1
+
+      - name: Build and sign the web image
+        id: image
+        uses: monkilabs/.github/actions/build-web-image@<sha> # v1.0.0
+        with:
+          image-repo: ghcr.io/${{ github.repository }}
+          cache-scope: staging
+          tags: |
+            ghcr.io/${{ github.repository }}:staging
+          ghcr-username: ${{ github.actor }}
+          ghcr-token: ${{ secrets.GITHUB_TOKEN }}
+          build-args: |
+            NEXT_PUBLIC_SITE_URL=${{ vars.NEXT_PUBLIC_SITE_URL }}
+```
+
+## deploy-convex
+
+`actions/deploy-convex`. Runs `npx convex deploy` under a time limit per
+attempt, and retries only the gateway errors (502-504, Cloudflare's 520-527
+and 530, connection resets) a proxied backend answers when it is slow: up to 4
+attempts, 30, 75 and 150 seconds apart. A stopped attempt is not retried, and
+neither is any other failure.
+
+Check out, set up Node and install your dependencies first; the action runs
+the `convex` package from your `node_modules`. Restore any generated file the
+functions import before it, and run a check that reads the deployed backend
+after it.
+
+Pass exactly one auth style: `convex-deploy-key` (Convex Cloud), or
+`convex-self-hosted-url` with `convex-self-hosted-admin-key`.
+
+With `plane` set, a step first proves that the key, the deploy URL and
+`convex-url` (the URL the image was built with) name one deployment, of that
+plane. Without `convex-instance-name` it derives the instance from the URL:
+`db.<zone>` is the production instance `<label>-prod`, `db-staging.<zone>` the
+staging instance `<label>-staging` (`<label>` is the zone's first label), and
+on Convex Cloud the deployment is the first label of `<name>.convex.cloud`.
+This catches a secret set at repository level, which every environment
+inherits.
+
+Inputs:
+
+| Input | Default | Meaning |
+| --- | --- | --- |
+| `convex-self-hosted-url` | empty | The self-hosted backend's URL. |
+| `convex-self-hosted-admin-key` | empty | Its admin key, `<instance>\|<secret>`. |
+| `convex-deploy-key` | empty | A Convex Cloud deploy key. |
+| `attempt-timeout-seconds` | `600` | How long one attempt may run before it is stopped. |
+| `plane` | empty | `staging` or `production`: runs the plane check. Empty skips it. |
+| `convex-url` | empty | With `plane`: the Convex URL the web image was built with. |
+| `convex-instance-name` | empty | With `plane`: the deployment the credentials must name, instead of the derived one. |
+
+Outputs: none. Secrets: the admin key or the deploy key. Permissions:
+`contents: read`.
+
+```yaml
+      - name: Deploy Convex functions
+        uses: monkilabs/.github/actions/deploy-convex@<sha> # v1.0.0
+        with:
+          plane: staging
+          convex-url: ${{ vars.NEXT_PUBLIC_CONVEX_URL }}
+          convex-self-hosted-url: ${{ vars.CONVEX_SELF_HOSTED_URL }}
+          convex-self-hosted-admin-key: ${{ secrets.CONVEX_SELF_HOSTED_ADMIN_KEY }}
+```
+
+## deploy-dokku
+
+`actions/deploy-dokku`. Verifies the image's cosign signature against the
+identity you name, then runs `dokku git:from-image <app> <image@digest>` over
+SSH as the `dokku` user, with a pinned host key. An image named by a tag is
+refused. With `access-client-id`, SSH goes through a Cloudflare Access tunnel
+(a pinned, checksummed `cloudflared`, x64 runners only), so the node's port 22
+can stay closed to the internet.
+
+It retries a pull that collided with another release on the same node (shared
+layers pulled together, or another app's image prune deleting the pull's
+lease), up to 3 attempts. Every other failure fails at once. It runs
+`ps:rebuild` only when dokku says the image is already committed ("No changes
+detected"), never as a fallback. The SSH key and known hosts are written under
+`$RUNNER_TEMP` and removed in the last step, which always runs.
+
+Inputs:
+
+| Input | Default | Meaning |
+| --- | --- | --- |
+| `image` | required | The image with its digest: `<repo>@sha256:<hex>`. |
+| `app` | required | The Dokku app. |
+| `host` | required | The Dokku host. |
+| `ssh-private-key` | required | A key the `dokku` user accepts. |
+| `ssh-known-hosts` | required | The host's key line(s). |
+| `cosign-identity-regexp` | required | The signing workflow's identity, as a regex: `^https://github\.com/<owner>/<repo>/\.github/workflows/<file>@refs/...$`. |
+| `cosign-oidc-issuer` | `https://token.actions.githubusercontent.com` | The OIDC issuer. |
+| `registry` | `ghcr.io` | The registry holding the image and its signature. |
+| `registry-username` | empty | The registry user, for reading the signature. |
+| `registry-password` | empty | A token that can read the signature. For a private GHCR package, `GITHUB_TOKEN` is refused for the `.sig` tag: use one with `read:packages`. Empty: no login. |
+| `access-client-id` | empty | Cloudflare Access service-token ID. Set: SSH goes through the tunnel. |
+| `access-client-secret` | empty | Its secret. |
+
+Outputs: none. Secrets: `ssh-private-key`, `registry-password`,
+`access-client-secret`. Permissions: `contents: read`; the registry token, not
+the job's, reads the signature. Runs on an x64 runner with Docker (the
+registry login uses the Docker CLI).
+
+```yaml
+      - name: Deploy to Dokku
+        uses: monkilabs/.github/actions/deploy-dokku@<sha> # v1.0.0
+        with:
+          image: ghcr.io/${{ github.repository }}@${{ needs.build.outputs.digest }}
+          app: ${{ vars.DOKKU_APP }}
+          host: ${{ vars.DOKKU_HOST }}
+          ssh-private-key: ${{ secrets.DOKKU_DEPLOY_SSH_KEY }}
+          ssh-known-hosts: ${{ vars.DOKKU_SSH_KNOWN_HOSTS }}
+          cosign-identity-regexp: ^https://github\.com/${{ github.repository }}/\.github/workflows/deploy\.yml@refs/heads/main$
+          registry-username: ${{ github.actor }}
+          registry-password: ${{ secrets.GHCR_READ_TOKEN }}
+          access-client-id: ${{ vars.DOKKU_ACCESS_CLIENT_ID }}
+          access-client-secret: ${{ secrets.DOKKU_ACCESS_CLIENT_SECRET }}
+```
+
+## smoke-check
+
+`actions/smoke-check`. Probes a deploy after the flip. `<site-url>/api/public-health`
+must answer a body with `"status":"ok"`, so your app needs that route. With a
+backend, a public, no-argument Convex query must answer `"status":"success"`,
+each query in `convex-checks` must answer `true`, and the query in
+`site-url-query` must answer the backend's SITE_URL with the same origin as
+`site-url`. Each probe is tried `attempts` times, `delay` seconds apart; a
+definite wrong answer (`false`, a redirect to a login) fails at once. It runs
+every probe before failing, so one run names every problem.
+
+Needs nothing checked out: bash, curl, jq and sed. A check of your own (more
+pages, security headers) is a step after it.
+
+Inputs:
+
+| Input | Default | Meaning |
+| --- | --- | --- |
+| `site-url` | required | The web app's public base URL. |
+| `convex-url` | empty | The backend's public URL. Set it with `convex-query`, or neither. |
+| `convex-query` | empty | A public, no-argument query, `module:function`. |
+| `convex-checks` | empty | Public, no-argument queries that must answer `true`, one per line. |
+| `site-url-query` | empty | A public query that answers the backend's SITE_URL. |
+| `attempts` | `6` | Tries per probe. |
+| `delay` | `10` | Seconds between tries. |
+
+Outputs: none. Secrets: none. Permissions: none beyond the job's.
+
+```yaml
+      - name: Smoke check
+        uses: monkilabs/.github/actions/smoke-check@<sha> # v1.0.0
+        with:
+          site-url: ${{ vars.NEXT_PUBLIC_SITE_URL }}
+          convex-url: ${{ vars.NEXT_PUBLIC_CONVEX_URL }}
+          convex-query: health:ping
+```
+
+## Tests
+
+`.github/workflows/test-actions.yml` runs on every pull request: the tests in
+`tests/`, which run the actions' real steps with fake `ssh`, `curl`, `npx`,
+`docker`, `cosign` and `sleep`, and the pin check over `actions/`. To run the
+tests locally you need Node 22 or later, and `yq` or Python with PyYAML:
+
+```sh
+node --test tests/*.test.mjs
 ```

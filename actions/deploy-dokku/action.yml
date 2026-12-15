@@ -1,0 +1,274 @@
+# Deploys a signed container image to a Dokku app, by digest, over SSH as the
+# `dokku` user. The release seam: verify the signature, then deploy those bytes.
+#
+# BY DIGEST, NEVER BY TAG. A tag is mutable, so "deploy :production" can ship
+# other bytes than the ones CI signed. The digest is what cosign signed and
+# what the deploy names, so the signature check and the deploy agree on one
+# artifact. An image without `@sha256:` is refused.
+#
+# THE `dokku` USER can run app-level verbs only: no plugin installs, no host
+# access. A leaked deploy key can redeploy apps; it cannot touch the node.
+#
+# CALLER'S JOB: check out first only if you need the repository for later
+# steps (this action needs none of it). Credentials arrive as inputs, from
+# secrets; the action writes them under $RUNNER_TEMP and removes them in its
+# last step, which runs even when the deploy fails.
+name: Deploy an image to Dokku by digest
+description: 'Verify the image signature with cosign, then `dokku git:from-image` it by digest over SSH, optionally through a Cloudflare Access tunnel. Retries only a pull that collided with another release on the node.'
+
+inputs:
+  image:
+    description: 'Full image reference INCLUDING the @sha256 digest.'
+    required: true
+  app:
+    description: Dokku app name on the node (e.g. myapp-web).
+    required: true
+  host:
+    description: Host running dokku (the app node).
+    required: true
+  ssh-private-key:
+    description: Deploy-only private key accepted for the `dokku` user.
+    required: true
+  access-client-id:
+    description: >
+      Cloudflare Access service-token ID. When set, SSH is proxied through the
+      tunnel instead of connecting to the host directly.
+    required: false
+    default: ''
+  access-client-secret:
+    description: Cloudflare Access service-token secret.
+    required: false
+    default: ''
+  ssh-known-hosts:
+    description: >
+      Pinned host key line(s) for `host`. Required: an unauthenticated deploy
+      channel to production is MITM-able, and StrictHostKeyChecking=no would
+      make a swapped host key invisible.
+    required: true
+  cosign-identity-regexp:
+    description: >
+      The certificate identity the signature must carry, as a regular
+      expression: the URL of the workflow that signed the image, such as
+      `^https://github\.com/<owner>/<repo>/\.github/workflows/deploy\.yml@refs/heads/main$`.
+      Must match the identity any other verifier of this product's images uses.
+    required: true
+  cosign-oidc-issuer:
+    description: OIDC issuer for keyless verification.
+    required: false
+    default: https://token.actions.githubusercontent.com
+  registry:
+    description: Registry host holding the image and its signature.
+    required: false
+    default: ghcr.io
+  registry-username:
+    description: Registry user for reading the SIGNATURE (see the login step).
+    required: false
+    default: ''
+  registry-password:
+    description: >
+      Registry token that can READ the signature. GITHUB_TOKEN is NOT enough:
+      GHCR answers DENIED for the `.sig` tag of a private package even with
+      `packages: write`, while the same digest verifies with a token that has
+      `read:packages`. Pass such a token from a secret.
+    required: false
+    default: ''
+
+runs:
+  using: composite
+  steps:
+    - name: Install cosign
+      uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+
+    # The signature is stored as an ORDINARY LAYER beside the image, so a
+    # private package makes it private too: `cosign verify` then fails with
+    # UNAUTHORIZED from the registry token endpoint, not with "no signature
+    # found". A build job logs in to push; a deploy job has to log in to read.
+    - name: Log in to the registry
+      if: inputs.registry-password != ''
+      uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+      with:
+        registry: ${{ inputs.registry }}
+        username: ${{ inputs.registry-username }}
+        password: ${{ inputs.registry-password }}
+
+    # FAIL-CLOSED, and on this path it is the ONLY gate. Infrastructure tooling
+    # that deploys by its own path may verify the signature too, but
+    # `git:from-image` driven from CI goes through none of it, so nothing
+    # downstream re-checks the signature.
+    - name: Verify the image signature
+      shell: bash
+      env:
+        IMAGE: ${{ inputs.image }}
+        IDENTITY: ${{ inputs.cosign-identity-regexp }}
+        ISSUER: ${{ inputs.cosign-oidc-issuer }}
+      run: |
+        set -euo pipefail
+        case "$IMAGE" in
+          *@sha256:*) : ;;
+          *) echo "REFUSING: image '$IMAGE' is not digest-pinned. A tag is mutable, so the bytes deployed need not be the bytes signed." >&2; exit 1 ;;
+        esac
+        cosign verify "$IMAGE" \
+          --certificate-identity-regexp "$IDENTITY" \
+          --certificate-oidc-issuer "$ISSUER" > /dev/null
+        echo "signature verified: $IMAGE"
+
+    # WHY A TUNNEL AT ALL. When the node's port 22 is open only to the
+    # operator's addresses, a GitHub-hosted runner cannot reach it ("Connection
+    # timed out"). Rather than opening 22 to GitHub's whole IP space, the node
+    # runs a Cloudflare Tunnel and CI proxies through it, authenticating with an
+    # Access service token. Port 22 stays shut to the internet.
+    #
+    # PINNED + CHECKSUMMED. Fetching `releases/latest` and running it would put
+    # an unpinned binary on the runner that holds the deploy key and the Access
+    # service token at that moment: the highest-value supply-chain surface in a
+    # deploy. `latest` would also let the version change under a rerun of an
+    # old commit.
+    #
+    # Cloudflare publishes no checksum sidecar for this asset, so the digest is
+    # recorded here, computed from the downloaded artifact and confirmed to be a
+    # linux x86-64 ELF rather than an HTML error page. The binary is x86-64, so
+    # the tunnel needs an x64 runner.
+    #
+    # To bump: download the new asset, `shasum -a 256` it, and update BOTH values.
+    - name: Install cloudflared
+      if: inputs.access-client-id != ''
+      shell: bash
+      env:
+        CLOUDFLARED_VERSION: '2026.8.3'
+        CLOUDFLARED_SHA256: 'f29324fe934d1e100617484c78deef803c4dc2cd351d645bbde42e96b4fccc5e'
+      run: |
+        set -euo pipefail
+        curl -fsSL "https://github.com/cloudflare/cloudflared/releases/download/${CLOUDFLARED_VERSION}/cloudflared-linux-amd64" \
+          -o "$RUNNER_TEMP/cloudflared"
+        echo "${CLOUDFLARED_SHA256}  $RUNNER_TEMP/cloudflared" | sha256sum -c -
+        chmod +x "$RUNNER_TEMP/cloudflared"
+        "$RUNNER_TEMP/cloudflared" --version
+
+    - name: Configure SSH
+      shell: bash
+      env:
+        KEY: ${{ inputs.ssh-private-key }}
+        KNOWN: ${{ inputs.ssh-known-hosts }}
+      run: |
+        set -euo pipefail
+        umask 077
+        mkdir -p "$RUNNER_TEMP/dokku-ssh"
+        printf '%s\n' "$KEY" > "$RUNNER_TEMP/dokku-ssh/id"
+        printf '%s\n' "$KNOWN" > "$RUNNER_TEMP/dokku-ssh/known_hosts"
+        chmod 600 "$RUNNER_TEMP/dokku-ssh/id" "$RUNNER_TEMP/dokku-ssh/known_hosts"
+        test -s "$RUNNER_TEMP/dokku-ssh/known_hosts" || { echo "known_hosts is empty — refusing an unverified deploy channel" >&2; exit 1; }
+
+    - name: Deploy by digest
+      shell: bash
+      env:
+        IMAGE: ${{ inputs.image }}
+        APP: ${{ inputs.app }}
+        HOST: ${{ inputs.host }}
+        ACCESS_ID: ${{ inputs.access-client-id }}
+        ACCESS_SECRET: ${{ inputs.access-client-secret }}
+      run: |
+        set -uo pipefail
+        D="$RUNNER_TEMP/dokku-ssh"
+        # An ssh CONFIG FILE, not a $SSH variable. A ProxyCommand carries spaces,
+        # and an unquoted variable expansion would word-split it into nonsense;
+        # the failure then looks like a broken proxy rather than broken quoting.
+        {
+          echo "Host target"
+          echo "  HostName $HOST"
+          echo "  User dokku"
+          echo "  IdentityFile $D/id"
+          echo "  UserKnownHostsFile $D/known_hosts"
+          echo "  StrictHostKeyChecking yes"
+          echo "  BatchMode yes"
+          # KEEPALIVES. `git:from-image` goes quiet for long stretches while dokku
+          # builds and releases, and a connection through cloudflared and
+          # Cloudflare Access is dropped when it looks idle. The failure is
+          # `client_loop: send disconnect: Broken pipe` with rc 255, mid-release,
+          # which the guard below correctly refuses to paper over. Without these
+          # lines, 3 of 12 consecutive deploys through a tunnel failed that way.
+          #
+          # SSH-level, not TCP-level: TCPKeepAlive travels the wire and a proxy can
+          # answer or ignore it, while ServerAlive rides inside the SSH channel and so
+          # proves the whole path is alive. 15s x 8 tolerates a two-minute stall,
+          # longer than any pause a healthy release produces, far shorter than the job.
+          echo "  ServerAliveInterval 15"
+          echo "  ServerAliveCountMax 8"
+          if [ -n "${ACCESS_ID:-}" ]; then
+            echo "  ProxyCommand $RUNNER_TEMP/cloudflared access ssh --hostname %h"
+          fi
+        } > "$D/config"
+        # Service token via the ENVIRONMENT, never argv: argv is world-readable
+        # in `ps` on the runner, and cloudflared reads these names natively.
+        export TUNNEL_SERVICE_TOKEN_ID="${ACCESS_ID:-}"
+        export TUNNEL_SERVICE_TOKEN_SECRET="${ACCESS_SECRET:-}"
+
+        out=$(mktemp)
+        # TWO CONCURRENT-RELEASE RACES, and only those, are retried. Both need
+        # another release on the same node at the same moment.
+        #  1. Two images that share layers, pulled together, make containerd
+        #     race over the same content-store paths:
+        #       failed commit on ref "layer-sha256:…": commit failed: rename
+        #       …/ingest/…/data …/blobs/sha256/…: no such file or directory
+        #     Two apps of one product deploying seconds apart hit it.
+        #  2. Every dokku deploy, once it has its own image, runs `docker image
+        #     prune --all --filter label=com.dokku.app-name=<its app>` before
+        #     it builds, and on the containerd image store a prune first
+        #     deletes EVERY in-flight pull's lease, whatever the filter (moby
+        #     daemon/containerd/image_prune.go). A pull running then dies:
+        #       lease does not exist: not found
+        #     A deploy hit it while another app's deploy on the same node pruned.
+        # Any two releases that reach one node together can collide: two apps
+        # of one product, or two products that share a node. Infrastructure
+        # tooling can serialize its own pulls with a lock; this action runs as
+        # the `dokku` user, which can run nothing but dokku commands. A pull that
+        # fails commits nothing, so the same request is correct again once the
+        # other release has moved on. "unauthorized" and every other failure
+        # still fail at once, below.
+        attempt=1
+        while :; do
+          if ssh -F "$D/config" target -- git:from-image "$APP" "$IMAGE" 2>&1 | tee "$out"; then
+            echo "deployed $APP <- $IMAGE"
+            exit 0
+          fi
+          rc=${PIPESTATUS[0]}
+          if [ "$attempt" -lt 3 ] && grep -q "Failed to pull image" "$out" &&
+            grep -qE 'failed commit on ref|failed to (register|extract) layer|Lchown|: no such file or directory|lease does not exist' "$out"; then
+            echo "::warning::$APP: the pull collided with another release on the node (attempt $attempt of 3); retrying in $((attempt * 20))s" >&2
+            sleep $((attempt * 20))
+            attempt=$((attempt + 1))
+            continue
+          fi
+          break
+        done
+
+        # ps:rebuild is a recovery for EXACTLY ONE failure, and must never be a
+        # blanket fallback. An earlier version ran it after ANY failure, so when
+        # the node could not pull the image ("unauthorized") ps:rebuild
+        # redeployed the days-old image already committed, and the job reported
+        # success. A green pipeline that deploys nothing is the precise failure
+        # this seam exists to prevent, and the fallback had recreated it one
+        # layer down.
+        #
+        # The legitimate case is narrow: a deploy that dies mid-flight leaves the
+        # image COMMITTED to dokku's git but never deployed, and every retry then
+        # hits "No changes detected" forever. That string is the signal the image
+        # is already committed, which is what makes rebuilding from it correct.
+        if ! grep -qi "No changes detected" "$out"; then
+          echo "git:from-image failed (rc=$rc) and the error is not 'No changes detected'," >&2
+          echo "so the intended digest is NOT committed. Refusing to ps:rebuild: it would" >&2
+          echo "redeploy whatever is already committed and report success." >&2
+          exit "$rc"
+        fi
+
+        echo "image already committed ('No changes detected') — rebuilding to be sure it is DEPLOYED" >&2
+        if ssh -F "$D/config" target -- ps:rebuild "$APP"; then
+          echo "$APP rebuilt from the committed image"
+          exit 0
+        fi
+        echo "ps:rebuild failed; original git:from-image rc=$rc" >&2
+        exit "$rc"
+
+    - name: Scrub credentials
+      if: always()
+      shell: bash
+      run: rm -rf "$RUNNER_TEMP/dokku-ssh"

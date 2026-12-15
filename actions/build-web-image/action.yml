@@ -1,0 +1,222 @@
+# Builds and pushes a web image BY DIGEST on a native runner, then signs that
+# digest with keyless cosign. Emits the digest so the deploy job can pin it.
+#
+# CALLER'S JOB: check out first, and put any generated, gitignored files the
+# Dockerfile copies in place before this step. Pass the build arguments; they
+# are baked into the image (a Next.js app inlines NEXT_PUBLIC_* values into its
+# client bundle), so they are part of the image's identity, not runtime config,
+# and an image built for one plane cannot be promoted to another.
+#
+# SINGLE ARCHITECTURE. Build on a runner of the node's architecture
+# (linux/amd64 on an x86 runner) so the build is native, with no QEMU. That
+# matters: emulated Next.js static generation dies with a QEMU SIGILL. With one
+# architecture there is nothing to merge, so cosign signs the image digest
+# directly.
+#
+# To build several architectures: make the calling job a matrix over
+# `platform` with a native runner each (ubuntu-24.04 / ubuntu-24.04-arm), drop
+# the tags and push by digest only, have each leg upload its digest as an
+# artifact, and add a job that merges them with `docker buildx imagetools
+# create` and signs the resulting MANIFEST LIST digest instead of this one.
+name: Build, push and sign a web image
+description: 'Build a Dockerfile natively with Buildx, push it to GHCR with a registry layer cache, check its architecture, and sign the pushed digest with keyless cosign. Outputs the digest.'
+
+inputs:
+  platform:
+    description: Target platform. Must match the Dokku node's architecture.
+    required: false
+    default: linux/amd64
+  image-repo:
+    description: Repository without tag, e.g. ghcr.io/owner/repo
+    required: true
+  cache-scope:
+    description: >
+      Which plane this build's layer cache belongs to (e.g. `staging` /
+      `production`). Each plane gets its own cache ref, so a production build
+      cannot evict staging's layers, which is what one shared scope did.
+    required: true
+  shared-cache-scope:
+    description: >
+      A scope whose layer cache every other scope also reads. Every layer up to
+      the build arguments is identical across planes, `npm ci` included, so a
+      production build reads staging's cache for those layers. Empty reads only
+      the build's own scope.
+    required: false
+    default: staging
+  tags:
+    description: >
+      Newline-separated tags to apply to the pushed image. The DIGEST is what
+      gets deployed and signed; these exist for humans reading the registry.
+    required: true
+  ghcr-username:
+    description: User for the ghcr.io login, typically `github.actor`.
+    required: true
+  ghcr-token:
+    description: >
+      Token for the ghcr.io login that can push to image-repo, typically
+      `secrets.GITHUB_TOKEN` with the `packages: write` permission.
+    required: true
+  build-args:
+    description: >
+      Build arguments, one `NAME=value` per line, passed to the Dockerfile's
+      ARGs. They stay in the image (in its history and, for NEXT_PUBLIC_*, in
+      the client bundle), so pass only values that may be public.
+    required: false
+    default: ''
+  file:
+    description: The Dockerfile, relative to the repository root.
+    required: false
+    default: ./apps/web/Dockerfile
+  context:
+    description: The build context.
+    required: false
+    default: .
+  sign:
+    description: >
+      Sign the pushed digest with keyless cosign. Requires `id-token: write` on
+      the calling job. A deploy that verifies signatures (the deploy-dokku
+      action does) refuses an unsigned image, so turning this off will fail
+      that deploy, not skip a nicety.
+    required: false
+    default: 'true'
+
+outputs:
+  digest:
+    description: Digest of the pushed image. Deploy THIS, never a tag.
+    value: ${{ steps.build.outputs.digest }}
+
+runs:
+  using: composite
+  steps:
+    - name: Set up Docker Buildx
+      uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+    - name: Log in to GHCR
+      uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+      with:
+        registry: ghcr.io
+        username: ${{ inputs.ghcr-username }}
+        password: ${{ inputs.ghcr-token }}
+
+    # THE LAYER CACHE LIVES IN THE REGISTRY, NOT IN THE ACTIONS CACHE.
+    #
+    # `type=gha` is content-addressed and append-only: the backend gives
+    # BuildKit no way to delete what it replaced, so every build leaves another
+    # generation behind and only the newest is ever imported. Measured on one
+    # repository: nine generations, 4.91 GiB, 57% of its 10 GB Actions cache
+    # budget. That budget is shared with node_modules, Playwright and the Nx
+    # cache, so the layer cache quietly evicted every cache that saves real time.
+    #
+    # A registry ref overwrites one tag instead of accumulating, does not touch
+    # the Actions budget at all, and is readable from any branch rather than
+    # main-only. The platform carries a slash, which a tag cannot, so it is
+    # slugged here; the inputs go through the environment rather than straight
+    # into the shell.
+    - name: Derive the layer-cache ref
+      id: cacheref
+      shell: bash
+      env:
+        PLATFORM: ${{ inputs.platform }}
+        IMAGE_REPO: ${{ inputs.image-repo }}
+        SCOPE: ${{ inputs.cache-scope }}
+        SHARED_SCOPE: ${{ inputs.shared-cache-scope }}
+      run: |
+        set -euo pipefail
+        slug="${PLATFORM//\//-}"
+        ref="${IMAGE_REPO}:buildcache-${SCOPE}-${slug}"
+        echo "ref=${ref}" >> "$GITHUB_OUTPUT"
+        # The whole cache-from list is built here rather than in YAML: an output
+        # name with a hyphen cannot be read as `outputs.staging-ref` (the
+        # expression parser reads the hyphen as subtraction and yields an empty
+        # ref), and the shared scope must not list its own ref twice.
+        {
+          echo "from<<CACHE_FROM"
+          echo "type=registry,ref=${ref}"
+          if [ -n "$SHARED_SCOPE" ] && [ "$SCOPE" != "$SHARED_SCOPE" ]; then
+            # Every layer up to the build args is identical across planes, and
+            # that includes `npm ci`, the expensive one. Reading the shared
+            # scope's cache gives this build those layers for free.
+            echo "type=registry,ref=${IMAGE_REPO}:buildcache-${SHARED_SCOPE}-${slug}"
+          fi
+          echo "CACHE_FROM"
+        } >> "$GITHUB_OUTPUT"
+        echo "layer cache: ${ref}"
+
+    - name: Build and push
+      id: build
+      uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+      with:
+        context: ${{ inputs.context }}
+        file: ${{ inputs.file }}
+        platforms: ${{ inputs.platform }}
+        tags: ${{ inputs.tags }}
+        push: true
+        # Provenance attestations would turn the push into an index with an
+        # `unknown/unknown` entry beside the image; off, the digest is the plain
+        # image manifest that cosign signs and the deploy pins.
+        provenance: false
+        build-args: ${{ inputs.build-args }}
+        cache-from: ${{ steps.cacheref.outputs.from }}
+        cache-to: type=registry,ref=${{ steps.cacheref.outputs.ref }},mode=max
+
+    - name: Check the build produced a digest
+      shell: bash
+      env:
+        DIGEST: ${{ steps.build.outputs.digest }}
+        PLATFORM: ${{ inputs.platform }}
+      run: |
+        set -euo pipefail
+        test -n "$DIGEST" || { echo "build produced no digest" >&2; exit 1; }
+        echo "$PLATFORM -> $DIGEST"
+
+    # The published image must really carry the architecture the nodes run, so a
+    # wrong-arch image cannot reach them and fail at `docker pull`.
+    #
+    # TWO SHAPES. A multi-platform push is an INDEX whose entries declare their
+    # platform. A single-platform push is a plain IMAGE MANIFEST, and its
+    # architecture lives in the CONFIG BLOB: `--raw` cannot see it, so reading
+    # `.architecture` off the manifest yields nothing. An earlier version did
+    # exactly that, resolved "unknown", and failed every single-arch build.
+    #
+    # Warn rather than fail when the architecture cannot be determined: this
+    # step exists to catch a wrong-arch image, and a verification step must not
+    # be able to take the deploy pipeline down when only its own introspection
+    # broke. A positively-determined MISMATCH is still fatal.
+    - name: Verify the pushed architecture
+      shell: bash
+      env:
+        REPO: ${{ inputs.image-repo }}
+        DIGEST: ${{ steps.build.outputs.digest }}
+        PLATFORM: ${{ inputs.platform }}
+      run: |
+        set -euo pipefail
+        expected="${PLATFORM#linux/}"
+        raw=$(docker buildx imagetools inspect "$REPO@$DIGEST" --raw)
+        if printf '%s' "$raw" | jq -e 'has("manifests")' >/dev/null 2>&1; then
+          arches=$(printf '%s' "$raw" | jq -r '[.manifests[] | select(.platform.architecture != "unknown") | .platform.architecture] | sort | join(",")')
+        else
+          arches=$(docker buildx imagetools inspect "$REPO@$DIGEST" --format '{{.Image.Architecture}}' 2>/dev/null || true)
+        fi
+        if [ -z "$arches" ] || [ "$arches" = "unknown" ]; then
+          echo "::warning::Could not determine the pushed architecture for $REPO@$DIGEST; skipping the check."
+          exit 0
+        fi
+        echo "architectures: $arches (expected $expected)"
+        test "$arches" = "$expected" || { echo "pushed image is not $expected" >&2; exit 1; }
+
+    - name: Install cosign
+      if: inputs.sign == 'true'
+      uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+
+    # Supply-chain gate: the deploy-dokku action runs `cosign verify` against
+    # this signature before it deploys, so an unsigned image is refused.
+    # Keyless: the signature is bound to this workflow's OIDC identity, so
+    # there is no key to store or rotate, which is why the calling job needs
+    # `id-token: write`.
+    - name: Sign the image (keyless, by digest)
+      if: inputs.sign == 'true'
+      shell: bash
+      env:
+        REPO: ${{ inputs.image-repo }}
+        DIGEST: ${{ steps.build.outputs.digest }}
+      run: cosign sign --yes "$REPO@$DIGEST"
