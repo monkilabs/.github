@@ -118,8 +118,13 @@ describe('smoke-check: the deploy actually serves', () => {
     assert.equal(count(r.calls, '/api/public-health'), 2);
   });
 
+  // Over Linux's 64 KiB pipe buffer, which is where `printf | grep -q` could
+  // die of SIGPIPE, and under its 128 KiB limit on one environment string,
+  // which the fake curl reads the body from: a larger body fails to start the
+  // step at all. The old pipe only breaks with GNU grep, which CI's runner
+  // has; a grep that reads all its input first passes either way.
   it('matches a health body larger than a pipe buffer', () => {
-    const r = smokeCheck({ FAKE_HEALTH: `{"status":"ok","pad":"${'x'.repeat(200000)}"}` });
+    const r = smokeCheck({ FAKE_HEALTH: `{"status":"ok","pad":"${'x'.repeat(100000)}"}` });
     assert.ok(r.out.includes('ok   web health (attempt 1)'));
     assert.equal(r.code, 0);
   });
