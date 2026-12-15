@@ -1,0 +1,297 @@
+# Verifies that a deploy actually serves, rather than that it merely
+# completed. Run it after the Dokku flip, against the plane's public URLs.
+#
+# `dokku git:from-image` reports success once the container's port accepts a
+# connection, so a process that boots and then 500s on every request deploys
+# "successfully" and the first report is a user's.
+#
+# WHAT IT PROBES:
+#   - `<site-url>/api/public-health` must answer a body containing
+#     `"status":"ok"`, so the app needs such a route;
+#   - with `convex-url` and `convex-query`: a public, no-argument Convex query
+#     must answer `"status":"success"`;
+#   - with `convex-checks`: each listed query must answer `true`;
+#   - with `site-url-query`: the query must answer the deployment's SITE_URL,
+#     and it must be the same origin as `site-url`.
+#
+# CALLER'S JOB: nothing to check out or install; it needs bash, curl, jq and
+# sed. Checks of the app's own (more pages, security headers) are steps after
+# this one.
+name: Smoke check a deploy
+description: "Probe a deployed web app's health route and, optionally, its Convex backend: a public query, configuration queries that must answer true, and the backend's SITE_URL against the website's origin. Retries, then fails naming every problem."
+
+inputs:
+  site-url:
+    description: Public base URL of the web app (e.g. https://example.com).
+    required: true
+  convex-url:
+    description: >
+      Public Convex deployment URL (e.g. https://db.example.com). Empty skips
+      the backend probe, together with `convex-query`.
+    required: false
+    default: ''
+  convex-query:
+    description: >
+      A PUBLIC, no-argument Convex query, e.g. `module:function`, used to prove
+      the deployed function bundle loads and executes. It needs no
+      credentials. Set it together with `convex-url`, or neither.
+    required: false
+    default: ''
+  site-url-query:
+    description: >
+      Optional. A PUBLIC, no-argument Convex query that answers the
+      deployment's SITE_URL. When set, the check fails unless it equals
+      `site-url`, the URL the image is built with.
+    required: false
+    default: ''
+  convex-checks:
+    description: >
+      Optional. Public, no-argument Convex queries that must answer `true`, one
+      per line: configuration the deployment must not run without.
+    required: false
+    default: ''
+  attempts:
+    description: How many times each probe is tried before it fails.
+    required: false
+    default: '6'
+  delay:
+    description: Seconds between two tries of a probe.
+    required: false
+    default: '10'
+
+runs:
+  using: composite
+  steps:
+    - name: Check the inputs
+      shell: bash
+      env:
+        SITE_URL: ${{ inputs.site-url }}
+        CONVEX_URL: ${{ inputs.convex-url }}
+        CONVEX_QUERY: ${{ inputs.convex-query }}
+        CONVEX_CHECKS: ${{ inputs.convex-checks }}
+        SITE_URL_QUERY: ${{ inputs.site-url-query }}
+        ATTEMPTS: ${{ inputs.attempts }}
+        DELAY: ${{ inputs.delay }}
+      run: |
+        set -euo pipefail
+        bad=0
+        if [ -z "${SITE_URL//[[:space:]]/}" ]; then
+          echo "::error::site-url is empty: is the site URL variable set on this environment?"
+          bad=1
+        fi
+        # Together or not at all: a probe of an empty URL would only fail, and
+        # a skipped probe must be one the caller asked for.
+        has_url=0
+        has_query=0
+        [ -z "$CONVEX_URL" ] || has_url=1
+        [ -z "$CONVEX_QUERY" ] || has_query=1
+        if [ "$has_url" != "$has_query" ]; then
+          echo "::error::convex-url and convex-query go together: pass both to probe the backend, or neither."
+          bad=1
+        fi
+        if [ -z "$CONVEX_URL" ] && [ -n "${CONVEX_CHECKS//[[:space:]]/}${SITE_URL_QUERY}" ]; then
+          echo "::error::convex-checks and site-url-query query the backend, so they need convex-url and convex-query."
+          bad=1
+        fi
+        case "$ATTEMPTS" in '' | *[!0-9]* | 0) echo "::error::attempts must be a positive whole number, got '$ATTEMPTS'."; bad=1 ;; esac
+        case "$DELAY" in '' | *[!0-9]*) echo "::error::delay must be a whole number of seconds, got '$DELAY'."; bad=1 ;; esac
+        exit "$bad"
+
+    # Two checks, because they fail independently: the web tier can serve while
+    # Convex is unreachable (the app renders, every query errors), and Convex can
+    # be healthy while the new image crash-loops.
+    #
+    # Retries because a flip is not instantaneous: the old container is retired
+    # only after the new one answers, and a proxy may hold a connection to the
+    # old one briefly. 6 x 10s, the default, is comfortably longer than an
+    # observed flip and far shorter than the job timeout.
+    - name: Smoke check — the deploy actually serves
+      shell: bash
+      env:
+        SITE_URL: ${{ inputs.site-url }}
+        CONVEX_URL: ${{ inputs.convex-url }}
+        CONVEX_QUERY: ${{ inputs.convex-query }}
+        CONVEX_CHECKS: ${{ inputs.convex-checks }}
+        ATTEMPTS: ${{ inputs.attempts }}
+        DELAY: ${{ inputs.delay }}
+      run: |
+        set -uo pipefail
+        fail=0
+
+        probe() { # name url matcher
+          n=0
+          while [ "$n" -lt "$ATTEMPTS" ]; do
+            n=$(( n + 1 ))
+            # A here-string, not `printf | grep -q`: grep -q exits on the first
+            # match, and under pipefail the writer's SIGPIPE fails the probe.
+            body="$(curl -fsS -m 20 "$2" 2>/dev/null)" && \
+              grep -q -- "$3" <<<"$body" && {
+                echo "  ok   $1 (attempt ${n})"
+                return 0
+              }
+            [ "$n" -lt "$ATTEMPTS" ] && sleep "$DELAY"
+          done
+          echo "::error::$1 did not come good after $ATTEMPTS attempts: $2"
+          echo "  last body: $(printf '%s' "${body:-<no response>}" | head -c 200)"
+          return 1
+        }
+
+        probe "web health"    "${SITE_URL%/}/api/public-health" '"status":"ok"' || fail=1
+
+        # A REAL query, not /version. `/version` answers from a backend with zero
+        # functions deployed, so it cannot tell "the backend is up" from "the
+        # functions are live": this executes one and requires a success status.
+        #
+        # Honest limit: it proves the bundle LOADS AND RUNS, not that it is the
+        # bundle this run pushed; the old code would answer too. Catching that
+        # needs a version marker inside the functions. What it does catch is the
+        # failure that actually happens: a deploy that leaves the backend unable
+        # to serve at all.
+        if [ -n "${CONVEX_URL:-}" ]; then
+          q="{\"path\":\"${CONVEX_QUERY}\",\"args\":{},\"format\":\"json\"}"
+          n=0
+          while [ "$n" -lt "$ATTEMPTS" ]; do
+            n=$(( n + 1 ))
+            # `|| body=""`: the shell runs with -e, and a failed command
+            # substitution in a plain assignment would end the step here, on
+            # the first failed try, without the retries or the error below.
+            body="$(curl -fsS -m 20 -X POST "${CONVEX_URL%/}/api/query" \
+              -H 'Content-Type: application/json' -d "$q" 2>/dev/null)" || body=""
+            case "$body" in
+              *'"status":"success"'*) echo "  ok   convex query (attempt ${n})"; break ;;
+            esac
+            if [ "$n" -ge "$ATTEMPTS" ]; then
+              echo "::error::convex query never succeeded: ${CONVEX_URL%/}/api/query"
+              echo "  last body: $(printf '%s' "${body:-<no response>}" | head -c 200)"
+              fail=1
+              break
+            fi
+            sleep "$DELAY"
+          done
+        else
+          echo "  --   no Convex probe configured"
+        fi
+
+        # Configuration a deployment must not run without, as public queries
+        # that answer `true`. The deploy is already live by now, so this cannot
+        # stop it; it makes the outage loud on the run that caused it instead of
+        # in a visitor's report. Each answer other than a definite `false` is
+        # retried; the curl runs inside a function called with `|| fail=1`, so
+        # a failed call is retried rather than ending the step.
+        check_convex() { # path
+          n=0
+          while [ "$n" -lt "$ATTEMPTS" ]; do
+            n=$(( n + 1 ))
+            body="$(curl -fsS -m 20 -X POST "${CONVEX_URL%/}/api/query" \
+              -H 'Content-Type: application/json' -d "{\"path\":\"$1\",\"args\":{},\"format\":\"json\"}" 2>/dev/null)"
+            case "$body" in
+              *'"status":"success"'*)
+                case "$body" in
+                  *'"value":true'*) echo "  ok   $1 (attempt ${n})"; return 0 ;;
+                  *'"value":false'*) echo "::error::$1 answered false: the deployment is missing configuration it needs (see the query's doc comment)"; return 1 ;;
+                esac ;;
+            esac
+            [ "$n" -lt "$ATTEMPTS" ] && sleep "$DELAY"
+          done
+          echo "::error::$1 never answered true: ${CONVEX_URL%/}/api/query"
+          echo "  last body: $(printf '%s' "${body:-<no response>}" | head -c 200)"
+          return 1
+        }
+        while IFS= read -r check; do
+          check="${check//[[:space:]]/}"
+          [ -n "$check" ] || continue
+          check_convex "$check" || fail=1
+        done <<< "${CONVEX_CHECKS:-}"
+
+        [ "$fail" -eq 0 ] || exit 1
+        echo "smoke check passed"
+
+    # Two settings in two places name the website's origin: SITE_URL in the
+    # Convex deployment (every email link, every payment return URL) and the
+    # site URL the web image is built with (canonical tags, share links). When
+    # they drift, for example a staging backend seeded with production's value,
+    # staging mails production links and every check above still passes.
+    #
+    # The website's side is `site-url`: pass the same value a deploy run passes
+    # to the image build, so it is the value the image was built with. (A
+    # rollback redeploys an older image; there it is the value the environment
+    # holds now.) It is not read off the website: a staging site behind
+    # Cloudflare Access answers anything but a few public paths with a 302 to
+    # its login page. Convex's side comes from a public query that answers
+    # SITE_URL normalised the way the app's senders read it.
+    #
+    # Runs after the step above, so only against a deploy that serves. A
+    # redirect from Convex is final, not retried: it means a login is in the
+    # way, and asking again will not get past it.
+    - name: "Smoke check: Convex SITE_URL is the website's origin"
+      if: inputs.site-url-query != ''
+      shell: bash
+      env:
+        WEBSITE_URL: ${{ inputs.site-url }}
+        CONVEX_URL: ${{ inputs.convex-url }}
+        SITE_URL_QUERY: ${{ inputs.site-url-query }}
+        ATTEMPTS: ${{ inputs.attempts }}
+        DELAY: ${{ inputs.delay }}
+      run: |
+        set -uo pipefail
+        # Normalised as the app is expected to normalise SITE_URL: trimmed, and
+        # no trailing slash.
+        web="$(printf '%s' "$WEBSITE_URL" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//; s#/*$##')"
+        if [ -z "$web" ]; then
+          echo "::error::site-url is empty, so there is nothing to compare Convex SITE_URL with. Is the site URL variable set on this GitHub environment?"
+          exit 1
+        fi
+
+        convex=""
+        answered=""
+        http=""
+        body=""
+        reply="$(mktemp "${RUNNER_TEMP:-/tmp}/smoke-site-url.XXXXXX")"
+        trap 'rm -f "$reply"' EXIT
+        q="{\"path\":\"${SITE_URL_QUERY}\",\"args\":{},\"format\":\"json\"}"
+        n=0
+        while [ "$n" -lt "$ATTEMPTS" ]; do
+          n=$(( n + 1 ))
+          # No -f: the status is read, so a redirect or an error page is named
+          # instead of passing for an answer.
+          meta="$(curl -sS -m 20 -o "$reply" -w '%{http_code} %{redirect_url}' -X POST "${CONVEX_URL%/}/api/query" \
+            -H 'Content-Type: application/json' -d "$q" 2>/dev/null)" || meta="000"
+          http="${meta%% *}"
+          body="$(cat "$reply" 2>/dev/null)" || body=""
+          case "$http" in
+            3??)
+              echo "::error::${CONVEX_URL%/}/api/query answered HTTP ${http} (to ${meta#* }): it is behind a login, so this check cannot read SITE_URL."
+              exit 1 ;;
+          esac
+          if [ "$http" = 200 ] && printf '%s' "$body" | jq -e '.status == "success"' >/dev/null 2>&1; then
+            answered=yes
+            # null (SITE_URL unset or malformed) and any non-string become "".
+            convex="$(printf '%s' "$body" | jq -r '.value | strings')" || convex=""
+            break
+          fi
+          [ "$n" -lt "$ATTEMPTS" ] && sleep "$DELAY"
+        done
+
+        echo "  website site URL (site-url): ${web}"
+        echo "  Convex SITE_URL (${SITE_URL_QUERY}): ${convex:-<none>}"
+        if [ -z "$answered" ]; then
+          echo "::error::${SITE_URL_QUERY} never answered: ${CONVEX_URL%/}/api/query (last HTTP ${http:-none})"
+          echo "  last body: $(printf '%s' "${body:-<no response>}" | head -c 200)"
+          exit 1
+        fi
+        if [ -z "$convex" ]; then
+          echo "::error::SITE_URL is unset or not an http(s) URL on ${CONVEX_URL}. Emails and payment redirects from this deployment have no working links. Set it to ${web} in the Convex deployment's environment."
+          exit 1
+        fi
+        # Scheme and host compare without case, as browsers treat them.
+        origin_key() {
+          local scheme="${1%%://*}" rest="${1#*://}"
+          local host="${rest%%/*}"
+          printf '%s://%s%s' "$(printf '%s' "$scheme" | tr '[:upper:]' '[:lower:]')" \
+            "$(printf '%s' "$host" | tr '[:upper:]' '[:lower:]')" "${rest#"$host"}"
+        }
+        if [ "$(origin_key "$convex")" != "$(origin_key "$web")" ]; then
+          echo "::error::Convex SITE_URL is ${convex}, but the website is ${web}. Emails and payment redirects from this deployment send people to ${convex}. Set SITE_URL to ${web} in the Convex deployment's environment, or fix the site URL variable on this GitHub environment."
+          exit 1
+        fi
+        echo "  ok   Convex SITE_URL matches the website (${web})"

@@ -1,0 +1,296 @@
+# Pushes the Convex functions of one plane with `npx convex deploy`, retrying
+# only the gateway errors a proxied backend answers when it is slow.
+#
+# RUN IT AFTER THE WEB IMAGE EXISTS. Deploying the backend is the first
+# irreversible act of a release, so it comes after every fallible step that
+# can be retried for free: a failed build then no longer leaves the backend
+# ahead of a frontend that never shipped.
+#
+# CALLER'S JOB: check out, set up Node and install the dependencies (the
+# `convex` package), and put in place any generated, gitignored file the
+# functions import, before this step. A check that needs the deployed backend
+# (reading a value back from it, say) is a step after this one.
+#
+# Exactly one auth style: `convex-deploy-key` for Convex Cloud, or the
+# `convex-self-hosted-url` + `convex-self-hosted-admin-key` pair for a
+# self-hosted backend.
+#
+# THE PLANE CHECK, opt in with `plane`. A secret set at repository level is
+# inherited by every environment, so a staging deploy can present production's
+# key: it then dies with an opaque `401 BadAdminKey` (wrong backend) or deploys
+# staging's code to production (matching backend, wrong plane). With `plane`
+# set, the action first proves that the key, the URL the functions deploy to
+# and the URL the web image was built with (`convex-url`) name one deployment,
+# and that it belongs to that plane. See the check step for the rules.
+name: Deploy Convex functions
+description: 'Run `npx convex deploy` with a per-attempt timeout, retrying only transient gateway errors. Optionally proves first that the credentials and URLs belong to the plane being deployed.'
+
+inputs:
+  convex-self-hosted-url:
+    description: Convex deployment URL for the plane being deployed (self-hosted).
+    required: false
+    default: ''
+  convex-self-hosted-admin-key:
+    description: Admin key authenticating `npx convex deploy` against the self-hosted backend.
+    required: false
+    default: ''
+  convex-deploy-key:
+    description: CONVEX_DEPLOY_KEY for a Convex Cloud deployment. Leave empty for a self-hosted backend.
+    required: false
+    default: ''
+  attempt-timeout-seconds:
+    description: >
+      How long one `npx convex deploy` may run before it is stopped. A stopped
+      attempt is not retried: a stall is not the quick gateway error the
+      retries are for.
+    required: false
+    default: '600'
+  plane:
+    description: >
+      The plane being deployed, `staging` or `production`. Set it to run the
+      plane check before the deploy; empty skips it.
+    required: false
+    default: ''
+  convex-url:
+    description: >
+      With `plane`: the Convex URL the web image was built with (for example
+      NEXT_PUBLIC_CONVEX_URL). The deploy must target the backend the image
+      talks to, so it is checked against the credentials too.
+    required: false
+    default: ''
+  convex-instance-name:
+    description: >
+      With `plane`: the deployment the credentials must belong to, the
+      self-hosted instance name or the Convex Cloud deployment name. Empty
+      derives it from the URL; see the check step for the naming it assumes.
+    required: false
+    default: ''
+
+runs:
+  using: composite
+  steps:
+    - name: Check the inputs
+      shell: bash
+      env:
+        CONVEX_DEPLOY_KEY: ${{ inputs.convex-deploy-key }}
+        CONVEX_SELF_HOSTED_URL: ${{ inputs.convex-self-hosted-url }}
+        CONVEX_SELF_HOSTED_ADMIN_KEY: ${{ inputs.convex-self-hosted-admin-key }}
+        ATTEMPT_TIMEOUT_SECS: ${{ inputs.attempt-timeout-seconds }}
+      run: |
+        set -euo pipefail
+        if [ -n "${CONVEX_DEPLOY_KEY:-}" ]; then
+          if [ -n "${CONVEX_SELF_HOSTED_URL:-}${CONVEX_SELF_HOSTED_ADMIN_KEY:-}" ]; then
+            echo "::error::Both convex-deploy-key and the self-hosted pair are set. Pass exactly one auth style."
+            exit 1
+          fi
+        elif [ -z "${CONVEX_SELF_HOSTED_URL:-}" ] || [ -z "${CONVEX_SELF_HOSTED_ADMIN_KEY:-}" ]; then
+          echo "::error::No Convex credentials: pass convex-deploy-key (Convex Cloud), or both convex-self-hosted-url and convex-self-hosted-admin-key. Is the secret set on this environment?"
+          exit 1
+        fi
+        case "$ATTEMPT_TIMEOUT_SECS" in
+          '' | *[!0-9]* | 0) echo "::error::attempt-timeout-seconds must be a positive whole number of seconds, got '$ATTEMPT_TIMEOUT_SECS'."; exit 1 ;;
+        esac
+
+    # FAIL-CLOSED CREDENTIAL CHECK, run when `plane` is set. A plane check on
+    # variables guards them against a repository-level fallback; secrets fall
+    # back the same way.
+    #
+    # Three values must name one deployment: the key, the URL the functions
+    # deploy to, and the URL the image was built with. The image is checked
+    # because it is already pushed and is what the flip ships: a staging image
+    # baked with production's URL would serve staging's UI on production data.
+    #
+    # THE NAMING IT ASSUMES, when `convex-instance-name` is empty. Self-hosted:
+    # `db.<zone>` is the production instance `<label>-prod`, and
+    # `db-staging.<zone>` the staging instance `<label>-staging`, where
+    # `<label>` is the zone's first label. Convex Cloud: the deployment is the
+    # first label of `<name>.convex.cloud`.
+    #
+    # Setting `convex-instance-name` replaces the derived name, and for a URL
+    # outside that naming (or any Cloud deployment, whose name carries no
+    # plane) nothing can tell staging from production any more: the check then
+    # proves only that the key, the deploy URL and the image's URL agree with
+    # each other. Set it, like every value here, on the environment and never
+    # at repository level, where both planes inherit it. A URL that does follow
+    # the naming still has to name this plane.
+    #
+    # The name in a key is NOT secret (it is in the public URL) and is exactly
+    # the discriminating part, so this compares only that. A key not in the
+    # expected shape is refused without being printed.
+    - name: Check the credentials belong to this plane
+      if: inputs.plane != ''
+      shell: bash
+      env:
+        PLANE: ${{ inputs.plane }}
+        IMAGE_URL: ${{ inputs.convex-url }}
+        CONVEX_DEPLOY_KEY: ${{ inputs.convex-deploy-key }}
+        CONVEX_SELF_HOSTED_URL: ${{ inputs.convex-self-hosted-url }}
+        CONVEX_SELF_HOSTED_ADMIN_KEY: ${{ inputs.convex-self-hosted-admin-key }}
+        INSTANCE_NAME: ${{ inputs.convex-instance-name }}
+      run: |
+        set -euo pipefail
+        case "$PLANE" in
+          staging) suffix=staging ;;
+          production) suffix=prod ;;
+          *) echo "::error::plane must be 'staging' or 'production', got '$PLANE'."; exit 1 ;;
+        esac
+        host_of() { local h="${1#*://}"; h="${h%%/*}"; h="${h%%:*}"; printf '%s' "$h" | tr '[:upper:]' '[:lower:]'; }
+        # The plane a host names under the db. / db-staging. naming; empty outside it.
+        plane_of() { case "$1" in db-staging.*) echo staging ;; db.*) echo production ;; *) echo '' ;; esac; }
+
+        if [ -z "${IMAGE_URL:-}" ]; then
+          echo "::error::convex-url is empty: pass the Convex URL the image was built with."
+          exit 1
+        fi
+        image_host="$(host_of "$IMAGE_URL")"
+
+        if [ -n "${CONVEX_DEPLOY_KEY:-}" ]; then
+          # A deployment key is `<type>:<deployment-name>|<secret>` (convex's
+          # own deploymentNameFromAdminKey). A preview deploy key
+          # (`preview:<team>:<project>|…`), a project key or a legacy key
+          # without a prefix names no deployment, so nothing could be checked.
+          prefix="${CONVEX_DEPLOY_KEY%%|*}"
+          if [ "$prefix" = "$CONVEX_DEPLOY_KEY" ] || ! [[ "$prefix" =~ ^(prod|dev|preview):[a-z0-9-]+$ ]]; then
+            echo "::error::convex-deploy-key for '$PLANE' is not a deploy key for one deployment ('prod:<deployment>|…'). Create one for this plane's deployment in the Convex dashboard."
+            exit 1
+          fi
+          name="${prefix#*:}"
+          checked=0
+          case "$image_host" in
+            *.convex.cloud)
+              url_name="${image_host%%.*}"
+              if [ "$url_name" != "$name" ]; then
+                echo "::error::The deploy key is for deployment '$name', but the $PLANE image talks to $IMAGE_URL ('$url_name')."
+                echo "Set the deploy key as an ENVIRONMENT secret on '$PLANE'; a repository-level secret is inherited by every environment." >&2
+                exit 1
+              fi
+              checked=1
+              ;;
+          esac
+          if [ -n "${INSTANCE_NAME:-}" ]; then
+            if [ "$INSTANCE_NAME" != "$name" ]; then
+              echo "::error::The deploy key is for deployment '$name', but convex-instance-name for '$PLANE' is '$INSTANCE_NAME'."
+              exit 1
+            fi
+            checked=1
+          fi
+          if [ "$checked" -eq 0 ]; then
+            echo "::error::$image_host names no Convex Cloud deployment, so the deploy key cannot be checked against it. Pass convex-instance-name, the deployment's name, for '$PLANE'."
+            exit 1
+          fi
+          echo "deploy key for deployment '$name' matches $IMAGE_URL ($PLANE)"
+          exit 0
+        fi
+
+        case "$CONVEX_SELF_HOSTED_ADMIN_KEY" in
+          *'|'*) : ;;
+          *) echo "::error::convex-self-hosted-admin-key is not in '<instance-name>|<secret>' form."; exit 1 ;;
+        esac
+
+        host="$(host_of "$CONVEX_SELF_HOSTED_URL")"
+        if [ "$image_host" != "$host" ]; then
+          echo "::error::The $PLANE image talks to $image_host, but its functions would deploy to $host."
+          echo "Point convex-url and convex-self-hosted-url at the same backend, from ENVIRONMENT variables on '$PLANE'." >&2
+          exit 1
+        fi
+
+        # The plane rule applies whenever the URL follows the naming, override
+        # or not: the key can match its URL and both still belong to the other
+        # plane when both were inherited from repository level.
+        url_plane="$(plane_of "$host")"
+        if [ -n "$url_plane" ] && [ "$url_plane" != "$PLANE" ]; then
+          echo "::error::The $PLANE deploy targets $host, which is the $url_plane backend."
+          echo "Set the Convex URLs as ENVIRONMENT variables on '$PLANE'; a repository-level value is inherited by every environment." >&2
+          exit 1
+        fi
+
+        if [ -n "${INSTANCE_NAME:-}" ]; then
+          want="$INSTANCE_NAME"
+        elif [ -n "$url_plane" ]; then
+          case "$url_plane" in
+            staging) zone="${host#db-staging.}" ;;
+            production) zone="${host#db.}" ;;
+          esac
+          want="${zone%%.*}-${suffix}"
+        else
+          echo "::error::Cannot derive the Convex instance from '$host': expected db.<zone> (production) or db-staging.<zone> (staging). Pass convex-instance-name for '$PLANE' instead."
+          exit 1
+        fi
+
+        got="${CONVEX_SELF_HOSTED_ADMIN_KEY%%|*}"
+        if [ "$got" != "$want" ]; then
+          echo "::error::The admin key is for instance '$got', but this $PLANE deploy targets $CONVEX_SELF_HOSTED_URL (expects '$want')."
+          echo "Set the admin key as an ENVIRONMENT secret on '$PLANE'; a repository-level secret is inherited by every environment." >&2
+          exit 1
+        fi
+        echo "admin key instance '$got' matches $CONVEX_SELF_HOSTED_URL ($PLANE)"
+
+    - name: Deploy Convex functions
+      shell: bash
+      env:
+        CONVEX_DEPLOY_KEY: ${{ inputs.convex-deploy-key }}
+        CONVEX_SELF_HOSTED_ADMIN_KEY: ${{ inputs.convex-self-hosted-admin-key }}
+        CONVEX_SELF_HOSTED_URL: ${{ inputs.convex-self-hosted-url }}
+        # A deploy that stalls without erroring would hold the job, and with it
+        # every later deploy queued behind it, for GitHub's six-hour default. A
+        # healthy push takes under a minute; ten minutes, the default, leaves
+        # room for an index backfill on a large table. `timeout` signals the
+        # whole process group, so the node process npx starts is stopped too.
+        ATTEMPT_TIMEOUT_SECS: ${{ inputs.attempt-timeout-seconds }}
+      run: |
+        # `set +e` IS LOAD-BEARING. A composite's `shell: bash` runs
+        # `bash --noprofile --norc -eo pipefail {0}`, and `set -uo pipefail`
+        # does NOT clear -e: without it the first failing pipeline aborts
+        # before `code=$?`, making the loop below unreachable. That exact bug
+        # once shipped and hid a broken retry for a day.
+        set +e
+        set -uo pipefail
+        # Only the auth style in use reaches the CLI: an empty variable is
+        # removed, not passed as an empty value.
+        for v in CONVEX_DEPLOY_KEY CONVEX_SELF_HOSTED_URL CONVEX_SELF_HOSTED_ADMIN_KEY; do
+          [ -n "${!v:-}" ] || unset "$v"
+        done
+        max=4
+        # Generous, because the failure mode IS a timeout: a 52x arrives ~90-120s
+        # in, so an instant retry just re-enters the same slow window.
+        delays='30 75 150'
+        attempt=0
+        log="$(mktemp)"
+        while : ; do
+          attempt=$(( attempt + 1 ))
+          echo "::group::convex deploy — attempt ${attempt}/${max}"
+          timeout -k 30 "$ATTEMPT_TIMEOUT_SECS" npx convex deploy 2>&1 | tee "$log"
+          code=$?
+          echo '::endgroup::'
+          [ "$code" -eq 0 ] && {
+            [ "$attempt" -gt 1 ] && echo "::notice::convex deploy succeeded on attempt ${attempt}"
+            exit 0
+          }
+          # 124: timeout stopped it; 137: it ignored that and was killed 30 s
+          # later (or the system killed it, which the same message covers).
+          # Not retried: a stall is not the quick gateway error the
+          # retries below are for, and three more would hold the job for half
+          # an hour. Pushing the same code again is safe once someone has looked.
+          if [ "$code" -eq 124 ] || [ "$code" -eq 137 ]; then
+            echo "::error::convex deploy was stopped (exit ${code}, attempt ${attempt}): it did not finish within ${ATTEMPT_TIMEOUT_SECS}s, or was killed. The backend may have applied the push anyway. Check it answers, then re-run this job: pushing the same code twice is safe."
+            exit 1
+          fi
+          # 50[234] are the standard gateway errors; 52[0-7] and 530 are
+          # CLOUDFLARE's origin-side codes, which are the ones that actually fire
+          # when a self-hosted backend sits behind a proxied hostname:
+          #   520 unknown  521 origin down     522 connection timed out
+          #   523 unreachable  524 origin timeout  525/526 SSL  527 railgun
+          # 500/501 stay out deliberately: those can be genuine application
+          # errors, and retrying would bury a real defect.
+          if ! grep -qE '(\b(50[234]|52[0-7]|530)\b|IsolateNotClean|ECONNRESET|ETIMEDOUT|socket hang up|fetch failed)' "$log"; then
+            echo "::error::convex deploy failed for a non-transient reason — not retrying. See the log above."
+            exit "$code"
+          fi
+          if [ "$attempt" -ge "$max" ]; then
+            echo "::error::convex deploy still failing after ${max} attempts. The backend is not answering through Cloudflare; check the host before re-running."
+            exit "$code"
+          fi
+          delay=$(echo "$delays" | cut -d' ' -f"$attempt")
+          echo "Transient failure (exit ${code}). Retrying in ${delay}s…"
+          sleep "$delay"
+        done

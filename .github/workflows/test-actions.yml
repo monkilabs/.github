@@ -1,0 +1,39 @@
+# Checks this repository's own composite actions: their tests run the real
+# steps with fake commands (tests/), and every action they call must be pinned
+# to a commit SHA with a full version in a comment.
+#
+# The actions deploy production for their callers, and a caller runs a broken
+# one only when it deploys, so the check runs here, on every pull request.
+name: Test actions
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Action tests
+    # ubuntu-slim: the tests need bash, Node and yq, all on the image, and end
+    # in seconds; nothing here needs Docker.
+    runs-on: ubuntu-slim
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Run the tests
+        shell: bash
+        run: node --test tests/*.test.mjs
+
+  pins:
+    name: Pins
+    uses: ./.github/workflows/pin-check.yml
+    with:
+      path: actions
