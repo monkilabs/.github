@@ -43,6 +43,18 @@ export function findStep(action, name) {
   return step;
 }
 
+/** The parsed .github/workflows/<file> of this repository. */
+export function readWorkflow(file) {
+  return JSON.parse(yamlToJson(path.join(REPO_ROOT, '.github', 'workflows', file)));
+}
+
+/** A workflow job's step with this exact name; throws, as findStep does. */
+export function findJobStep(workflow, job, name) {
+  const step = workflow.jobs?.[job]?.steps?.find((s) => s.name === name);
+  if (!step?.run) throw new Error(`no run step named "${name}" in job "${job}"`);
+  return step;
+}
+
 /** Temporary directories, removed by cleanUp(). */
 const roots = [];
 
