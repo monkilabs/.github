@@ -1,0 +1,35 @@
+# Dependabot keeps the external actions this repository pins current: the
+# ones its reusable workflows call (.github/workflows/) and the ones its
+# composite actions call (actions/*/action.yml). `directory: /` alone reads
+# .github/workflows only, so the composites are listed in `directories` too.
+#
+# Callers pin this repository by commit SHA, so an update here reaches a
+# caller only when it moves its own pin.
+version: 2
+
+updates:
+  - package-ecosystem: github-actions
+    directories:
+      - /
+      - /actions/*
+    # Once a month, on a day and hour of its own so it does not queue behind
+    # other repositories' Dependabot runs. The cooldown skips releases younger
+    # than 5 days, because most broken releases are pulled or patched within
+    # that window. Security updates ignore both and open at once.
+    schedule:
+      interval: cron
+      cronjob: '0 6 10 * *'
+      timezone: Europe/Prague
+    cooldown:
+      default-days: 5
+    open-pull-requests-limit: 3
+    commit-message:
+      prefix: ci(deps)
+    groups:
+      security:
+        applies-to: security-updates
+        patterns:
+          - '*'
+      actions:
+        patterns:
+          - '*'
