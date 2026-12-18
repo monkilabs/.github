@@ -193,8 +193,16 @@ export function checkCatalogs(config) {
       try {
         parsed.set(id, signature(parseMessage(message.value)));
       } catch (error) {
-        if (!(error instanceof IcuSyntaxError)) throw error;
-        parsed.set(id, error);
+        // The parser recurses per nesting level, so a message nested deeply
+        // enough runs out of stack: no real catalog does, but it is still a
+        // message next-intl cannot use, so it is reported like one.
+        if (error instanceof RangeError) {
+          parsed.set(id, new IcuSyntaxError('the message nests too deeply to parse', 0));
+        } else if (error instanceof IcuSyntaxError) {
+          parsed.set(id, error);
+        } else {
+          throw error;
+        }
       }
     }
     return parsed.get(id);
@@ -371,7 +379,10 @@ export function main(env = process.env, { cwd = process.cwd(), log = console.log
   const display = config ? path.relative(cwd, config.messagesDir) || '.' : '';
   if (result) {
     const layout = result.layout === 'file' ? 'one file per locale' : 'a folder per locale';
-    log(`Checking ${display}: ${result.locales.size} locale(s) (${[...result.locales.keys()].join(', ')}) in ${layout}, source ${config.sourceLocale} with ${result.source.messages.size} key(s).`);
+    // Locale names are file names, and a file name can hold a line break that
+    // would start a workflow command of its own.
+    const locales = escapeData([...result.locales.keys()].join(', '));
+    log(`Checking ${escapeData(display)}: ${result.locales.size} locale(s) (${locales}) in ${layout}, source ${escapeData(config.sourceLocale)} with ${result.source.messages.size} key(s).`);
   }
   for (const problem of problems) log(formatProblem(problem, { actions, cwd }));
   const errors = problems.filter((p) => p.level === 'error').length;

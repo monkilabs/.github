@@ -624,7 +624,11 @@ export async function start(inputs, binary) {
     writeFileSync(envFile, `CONVEX_SELF_HOSTED_URL=${url}\nCONVEX_SELF_HOSTED_ADMIN_KEY=${adminKey}\n`, { mode: 0o600 });
 
     // Before the push, so no function ever runs without its environment.
-    const changes = [...(inputs.authKeys ? convexAuthKeys() : []), ...inputs.backendEnv];
+    const authKeys = inputs.authKeys ? convexAuthKeys() : [];
+    // Throwaway keys, never printed, but masked like the admin key in case the
+    // backend's log, shown on failure, ever echoes a value it was given.
+    for (const key of authKeys) mask(key.value);
+    const changes = [...authKeys, ...inputs.backendEnv];
     if (changes.length > 0) {
       await setBackendEnv(url, adminKey, changes);
       console.log(`Set ${changes.map((c) => c.name).join(', ')} on the backend.`);

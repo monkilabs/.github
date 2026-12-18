@@ -284,7 +284,7 @@ environment can redirect it.
 Seed data, fakes of outside services and checks of your own are steps after
 this one; with `export-env`, their `npx convex run` reaches this backend.
 
-Runs on Linux and macOS runners, x64 and ARM, with Node 22 or later. Nothing
+Runs on Linux and macOS runners, x64 and ARM, with Node 22.2 or later. Nothing
 to clean up on a GitHub-hosted runner, which stops a job's processes when the
 job ends. To free the ports sooner, kill the `pid` output, and
 `function-logs-pid` with `function-logs`. A failed run stops what it started.
@@ -1039,7 +1039,7 @@ jobs:
 `.github/workflows/test-actions.yml` runs on every pull request: the tests in
 `tests/`, which run the actions' real steps with fake `ssh`, `curl`, `npx`,
 `docker`, `cosign` and `sleep`, and the pin check over `actions/`. To run the
-tests locally you need Node 22 or later, and `yq` or Python with PyYAML:
+tests locally you need Node 22.2 or later, and `yq` or Python with PyYAML:
 
 ```sh
 node --test tests/*.test.mjs

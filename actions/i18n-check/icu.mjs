@@ -48,14 +48,21 @@ function isTagNameChar(c) {
 
 const isPluralType = (t) => t === 'plural' || t === 'selectordinal';
 
-// The skeleton's shape only, as next-intl's parser checks it before reading
-// it: something after `::`, and no empty option in a number skeleton
-// (`currency/`). Whether each stem means anything is not checked.
+// The skeleton's shape only: something after `::`, and in a number skeleton
+// no empty option (`currency/`), which next-intl's parser rejects, and no
+// empty stem (`::/currency/EUR`), which its parser accepts but which throws
+// when the message is formatted. Whether each stem means anything is not
+// checked.
 function checkSkeleton(skeleton, name, type, at) {
   if (!skeleton) throw new IcuSyntaxError(`{${name}, ${type}} has an empty skeleton after ::`, at);
   if (type !== 'number') return;
   for (const token of skeleton.split(WHITE_SPACE)) {
-    if (token.split('/').slice(1).some((option) => option === '')) {
+    if (token === '') continue;
+    const [stem, ...options] = token.split('/');
+    if (stem === '') {
+      throw new IcuSyntaxError(`{${name}, number} has an empty stem in its skeleton`, at);
+    }
+    if (options.some((option) => option === '')) {
       throw new IcuSyntaxError(`{${name}, number} has an empty option in its skeleton`, at);
     }
   }

@@ -167,7 +167,12 @@ runs:
             echo "pushed=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          git fetch --no-tags ${depth:+"$depth"} origin "$default"
+          # Without the fetch there is no telling whether the branch moved, and
+          # pushing again blind could land a baseline measured on an old commit.
+          if ! git fetch --no-tags ${depth:+"$depth"} origin "$default"; then
+            echo "::error::The push failed, and fetching ${default} to see whether it moved failed too, so the raised baseline was not pushed."
+            exit 1
+          fi
           if [ "$(git rev-parse FETCH_HEAD)" != "$GITHUB_SHA" ]; then
             echo "::notice::${default} moved past ${GITHUB_SHA:0:8} while this run measured it; the run for the newer commit ratchets the baseline instead."
             exit 0

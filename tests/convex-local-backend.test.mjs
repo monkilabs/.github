@@ -530,10 +530,13 @@ describe('convex-local-backend: start', () => {
     assert.equal(r.outputs['site-url'], `http://127.0.0.1:${port + 1}`);
     assert.ok(alive(Number(r.outputs.pid)), 'the backend outlives the step');
 
-    // Masked before anything could print it, and the instance secret too.
+    // Masked before anything could print it, and the instance secret and the
+    // two Convex Auth keys too.
     const masks = [...r.out.matchAll(/^::add-mask::(.*)$/gm)].map((m) => m[1]);
     assert.ok(masks.includes(key));
-    assert.equal(masks.length, 2);
+    assert.equal(masks.length, 4);
+    assert.ok(masks.some((m) => m.startsWith('-----BEGIN PRIVATE KEY-----')), 'the session-signing key is masked');
+    assert.ok(masks.some((m) => m.startsWith('{"keys":')), 'the JWKS is masked');
 
     assert.match(r.backend, /keygen e2e secret-length=64/);
     const serve = /^serve (.*) tz=(\S+)$/m.exec(r.backend);

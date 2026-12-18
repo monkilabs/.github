@@ -85,6 +85,9 @@ describe('i18n-check: the ICU parser', () => {
       '{n, plural, one {a} one {b} other {c}}': /branch "one" twice/,
       '{n, number, ::}': /empty skeleton/,
       '{n, number, ::currency/}': /empty option/,
+      // Parsed by next-intl, but it throws when the message is formatted.
+      '{n, number, ::/currency/EUR}': /empty stem/,
+      '{n, number, ::/EUR}': /empty stem/,
     };
     for (const [message, error] of Object.entries(refused)) {
       assert.throws(() => parseMessage(message), (e) => e instanceof IcuSyntaxError && error.test(e.message), message);
@@ -453,6 +456,22 @@ describe('i18n-check: settings and output', () => {
     assert.match(out.at(-1), /No errors, 1 warning/);
     assert.match(readFileSync(path.join(root, 'summary.md'), 'utf8'), /\| Choice left out \| 1 \|/);
     assert.equal(main({ MESSAGES_DIR: 'nowhere' }, { cwd: root, log: () => {} }), 1);
+  });
+
+  it('reports a message nested too deeply to parse instead of crashing', () => {
+    const deep = '{n, plural, other {'.repeat(20000) + 'x' + '}}'.repeat(20000);
+    const root = tree({ 'messages/en.json': { a: 'A', b: deep }, 'messages/de.json': { a: 'A', b: 'B' } });
+    const out = [];
+    assert.equal(main({ MESSAGES_DIR: 'messages' }, { cwd: root, log: (l) => out.push(l) }), 1);
+    assert.ok(out.some((l) => /nests too deeply/.test(l)), out.join('\n'));
+  });
+
+  it('escapes locale names, which are file names, in its log', () => {
+    const root = tree({ 'messages/en.json': { a: 'A' }, 'messages/de.json': { a: 'A' } });
+    writeFileSync(path.join(root, 'messages', 'x\n::error::forged.json'), JSON.stringify({ a: 'A' }));
+    const out = [];
+    main({ MESSAGES_DIR: 'messages', GITHUB_ACTIONS: 'true' }, { cwd: root, log: (l) => out.push(l) });
+    assert.ok(out.every((l) => !l.split('\n').some((part) => part.startsWith('::error::forged'))), out.join('\n'));
   });
 });
 
