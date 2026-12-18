@@ -1,0 +1,179 @@
+# Holds each project's test coverage to a committed baseline file, so coverage
+# can only go up. The rules, and why each exists, are in the header of
+# coverage-ratchet.mjs; this file passes it the inputs and, when asked, pushes
+# the raised baseline.
+#
+# TWO MODES.
+#   check    In a pull request's test job, after the coverage run. Fails
+#            naming every project and metric that fell below the baseline, or
+#            below the floor. Writes nothing.
+#   ratchet  On the default branch after each merge, after a coverage run of
+#            every project. Rewrites the baseline upward to what was measured,
+#            never lower; with `push`, commits it and pushes it to the default
+#            branch.
+#
+# WHY THE BASELINE RISES ONLY AFTER THE MERGE. A pull request job that pushed
+# its own raised baseline would push with a token whose pushes start no
+# workflow, so the new commit would carry no checks of its own, and a job that
+# then marked it green would assert a result nothing produced. Deferring costs
+# a pull request nothing: an improvement never fails the check.
+#
+# THE FLOOR. In a pull request the baseline file is the pull request's copy,
+# which it can edit. `floor-from-default-branch` holds it to the default
+# branch's copy as of the commit HEAD left it, read through the API: the
+# pull request cannot change that. Everything else in the check runs from the
+# pull request's own checkout, so a pull request that edits its workflow can
+# switch the check off; only the floor's numbers are out of its reach.
+#
+# PUSH GUARDS. `workflow_dispatch` can start a run on any branch, and a push of
+# HEAD to the default branch from a branch that descends from it would
+# fast-forward every unreviewed commit on that branch. So `push` refuses unless
+# the run is on the default branch and HEAD is the very commit the run was
+# started for. A rejected push is retried only while the default branch has
+# not moved. Once it has, these numbers describe an older commit: the run for
+# the newer commit ratchets instead, so this one stops quietly. Re-applying old
+# numbers onto a newer tip could overwrite a baseline that commit set on
+# purpose.
+#
+# Each project writes Istanbul's json-summary (`coverage-summary.json`, from
+# Jest's or Vitest's `json-summary` reporter) into a directory named for the
+# project, at any depth under `coverage-dir`: coverage/apps/web/ for `web`.
+# Runs on the job's Node (20 or later); check out first.
+name: Coverage ratchet
+description: 'Check coverage summaries against a committed baseline file, or raise the baseline to what was measured and push it.'
+
+inputs:
+  mode:
+    description: "'check' fails on any project or metric below the baseline or the floor, and writes nothing. 'ratchet' makes the same checks, then raises the baseline to what was measured."
+    required: true
+  baseline:
+    description: The baseline file, relative to the workspace. It must exist; commit it holding {} to start.
+    required: false
+    default: coverage-baseline.json
+  coverage-dir:
+    description: The directory the coverage summaries are under. A project is the name of the directory holding its coverage-summary.json.
+    required: false
+    default: coverage
+  policy:
+    description: 'An optional policy file, with a `target` percentage and per-project `exemptions` (metrics and a reason). Empty: no policy.'
+    required: false
+    default: ''
+  projects:
+    description: "The projects this run measured, separated by spaces, commas or newlines; empty means none. A project the baseline records coverage for must have a summary with numbers. 'all': every project the baseline and the floor list. A project with a summary is always checked."
+    required: false
+    default: all
+  floor:
+    description: 'Check mode. A baseline file the change under test cannot edit, written by an earlier step. Every metric is held to the higher of it and the baseline file, and a baseline file below it fails. Empty: none.'
+    required: false
+    default: ''
+  floor-from-default-branch:
+    description: "Check mode. 'true' reads the baseline file as of the commit HEAD left the default branch, through the GitHub API with github-token, and uses it as the floor. Not with floor."
+    required: false
+    default: 'false'
+  tolerance:
+    description: How many percentage points a metric may read below the baseline, or the policy's target, before it fails.
+    required: false
+    default: '0.3'
+  push:
+    description: "Ratchet mode. 'true' commits a raised baseline and pushes it to the default branch. Needs `contents: write`, and a checkout that kept its credentials."
+    required: false
+    default: 'false'
+  commit-message:
+    description: The message of the commit that raises the baseline.
+    required: false
+    default: 'chore: ratchet coverage baseline'
+  default-branch:
+    description: The repository's default branch. Empty, as on a schedule, asks GitHub.
+    required: false
+    default: ${{ github.event.repository.default_branch }}
+  github-token:
+    description: A token that can read the repository's contents, for floor-from-default-branch.
+    required: false
+    default: ${{ github.token }}
+
+outputs:
+  changed:
+    description: "'true' when ratchet mode rewrote the baseline file."
+    value: ${{ steps.compare.outputs.changed }}
+  pushed:
+    description: "'true' when push pushed a commit to the default branch."
+    value: ${{ steps.push.outputs.pushed }}
+
+runs:
+  using: composite
+  steps:
+    # The token reaches the script only when it reads the floor, the one thing
+    # it calls the API for.
+    - name: Compare coverage with the baseline
+      id: compare
+      shell: bash
+      env:
+        MODE: ${{ inputs.mode }}
+        BASELINE: ${{ inputs.baseline }}
+        COVERAGE_DIR: ${{ inputs.coverage-dir }}
+        POLICY: ${{ inputs.policy }}
+        PROJECTS: ${{ inputs.projects }}
+        FLOOR: ${{ inputs.floor }}
+        FLOOR_FROM_DEFAULT_BRANCH: ${{ inputs.floor-from-default-branch }}
+        TOLERANCE: ${{ inputs.tolerance }}
+        PUSH: ${{ inputs.push }}
+        DEFAULT_BRANCH: ${{ inputs.default-branch }}
+        API_TOKEN: ${{ inputs.floor-from-default-branch == 'true' && inputs.github-token || '' }}
+      run: node "${GITHUB_ACTION_PATH}/coverage-ratchet.mjs"
+
+    # The guards and the retry are explained in this file's header. Only the
+    # baseline is committed, whatever else the job left in the checkout.
+    - name: Commit and push the baseline
+      id: push
+      if: inputs.push == 'true'
+      shell: bash
+      env:
+        BASELINE: ${{ inputs.baseline }}
+        CHANGED: ${{ steps.compare.outputs.changed }}
+        COMMIT_MESSAGE: ${{ inputs.commit-message }}
+        DEFAULT_BRANCH: ${{ inputs.default-branch }}
+      run: |
+        set -euo pipefail
+        echo "pushed=false" >> "$GITHUB_OUTPUT"
+        default=$DEFAULT_BRANCH
+        if [ -z "$default" ]; then
+          default=$(git ls-remote --symref origin HEAD | sed -n 's|^ref: refs/heads/\(.*\)[[:space:]]HEAD$|\1|p')
+        fi
+        if [ -z "$default" ]; then
+          echo "::error::Could not learn the default branch, from the input or from origin."
+          exit 1
+        fi
+        head=$(git rev-parse HEAD)
+        if [ "${GITHUB_REF:-}" != "refs/heads/${default}" ] || [ "$head" != "${GITHUB_SHA:-}" ]; then
+          echo "::error::Refusing to push a baseline from ${GITHUB_REF:-an unknown ref} at ${head:0:12}: only a run on ${default}'s own commit may write to ${default}."
+          exit 1
+        fi
+        if [ "$CHANGED" != true ]; then
+          echo "No baseline changes."
+          exit 0
+        fi
+
+        git config user.name "github-actions[bot]"
+        git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+        git add -- "$BASELINE"
+        git commit --quiet -m "$COMMIT_MESSAGE" -- "$BASELINE"
+
+        depth=
+        if [ "$(git rev-parse --is-shallow-repository)" = true ]; then depth=--depth=1; fi
+        for attempt in 1 2 3; do
+          if git push origin "HEAD:refs/heads/${default}"; then
+            echo "Pushed on attempt $attempt."
+            git --no-pager show --stat --oneline HEAD
+            echo "pushed=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          git fetch --no-tags ${depth:+"$depth"} origin "$default"
+          if [ "$(git rev-parse FETCH_HEAD)" != "$GITHUB_SHA" ]; then
+            echo "::notice::${default} moved past ${GITHUB_SHA:0:8} while this run measured it; the run for the newer commit ratchets the baseline instead."
+            exit 0
+          fi
+          echo "Push failed on attempt $attempt with ${default} unchanged; retrying."
+          sleep $((attempt * 5))
+        done
+        echo "::error::Could not push the raised baseline after 3 attempts. If ${default} is protected, let GitHub Actions bypass the rule that blocks the push."
+        exit 1

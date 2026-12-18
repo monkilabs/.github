@@ -1,0 +1,231 @@
+# Reusable post-merge coverage ratchet: on the default branch, after each
+# merge, measure every project's coverage, raise the committed baseline file to
+# what was measured (never lower), and push it to the default branch.
+#
+# WHY AFTER THE MERGE. A pull request's test job checks its coverage against
+# the baseline with actions/coverage-ratchet in check mode, and writes
+# nothing; see that action's header. This job is the one that writes, from
+# the default branch's own merged state, and the only one that needs
+# `contents: write`.
+#
+# EVERY PROJECT, FOR REAL. The coverage command should measure every project
+# and skip the Nx cache (`nx run-many -t coverage --skip-nx-cache`). Not `nx
+# affected`: on a shallow checkout of a push, an affected computation can
+# resolve to nothing and run no task, and the baseline then never rises while
+# the job stays green. Not from the cache: this run is the source of the
+# committed numbers, and the backstop that proves the merged state passes.
+#
+# THE CALLER GRANTS `contents: write` on the calling job; this job asks for
+# it, and a run whose caller granted less fails to start. A protected default
+# branch must let GitHub Actions bypass the rule that blocks the push, or the
+# push fails after three attempts and says so. That bypass belongs to GitHub
+# Actions, not to this workflow: any run in the repository can use it, and a
+# run uses the workflow file of its own ref, so a branch that edits a workflow
+# can push past the rule. Grant it only if everyone who can push a branch may
+# change the default branch without review.
+#
+# CONCURRENCY IS THE CALLER'S, and it is needed: one group for the calling
+# workflow, with `cancel-in-progress: true`. Two runs would race on the push.
+# A newer merge may cancel an older run: the newer run measures a tip that
+# contains the older commit, and the older run's push would stop anyway once
+# the default branch moved.
+#
+# A JOB WITH STEPS OF ITS OWN (a generated file the tests import, a secret the
+# coverage command needs) uses actions/coverage-ratchet directly, with `mode:
+# ratchet` and `push: true`, after its own setup. This workflow is built on it.
+#
+# NEW BEHAVIOUR ARRIVES AS INPUTS THAT ARE OFF BY DEFAULT.
+#
+# The check is named "<caller's job name> / Ratchet".
+name: Coverage ratchet (reusable)
+
+on:
+  workflow_call:
+    inputs:
+      coverage-command:
+        description: "The command that writes every project's coverage summary, such as 'npx nx run-many -t coverage --skip-nx-cache'."
+        required: true
+        type: string
+      baseline:
+        description: "The baseline file. It must exist; commit it holding {} to start."
+        required: false
+        type: string
+        default: coverage-baseline.json
+      coverage-dir:
+        description: "The directory the coverage summaries are under."
+        required: false
+        type: string
+        default: coverage
+      policy:
+        description: "An optional policy file: a target percentage and per-project exemptions. Empty: no policy."
+        required: false
+        type: string
+        default: ''
+      tolerance:
+        description: "How many percentage points a metric may read below the baseline before it fails."
+        required: false
+        type: string
+        default: '0.3'
+      commit-message:
+        description: "The message of the commit that raises the baseline."
+        required: false
+        type: string
+        default: 'chore: ratchet coverage baseline'
+      runner:
+        description: "Runner label. ARM costs less than x64 for the same cores."
+        required: false
+        type: string
+        default: ubuntu-24.04-arm
+      timeout-minutes:
+        description: "The job's time limit."
+        required: false
+        type: number
+        default: 20
+      node-version:
+        description: "A Node version spec, such as '24'. Wins over node-version-file."
+        required: false
+        type: string
+        default: ''
+      node-version-file:
+        description: "The file that names the Node version, read when node-version is empty."
+        required: false
+        type: string
+        default: .nvmrc
+      dependency-cache:
+        description: "'npm' or 'node-modules', as in setup-nx."
+        required: false
+        type: string
+        default: npm
+      cache-key-prefix:
+        description: "The Nx cache key's prefix. Empty: no Nx cache."
+        required: false
+        type: string
+        default: coverage-ratchet
+      env:
+        description: "Extra environment for the coverage command, one NAME=value per line, such as NODE_OPTIONS. Not for secrets: the value is part of the caller's workflow file."
+        required: false
+        type: string
+        default: ''
+    outputs:
+      changed:
+        description: "'true' when the run raised the baseline."
+        value: ${{ jobs.ratchet.outputs.changed }}
+      pushed:
+        description: "'true' when the run pushed the raised baseline."
+        value: ${{ jobs.ratchet.outputs.pushed }}
+
+permissions:
+  contents: read
+
+jobs:
+  ratchet:
+    name: Ratchet
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: ${{ inputs.timeout-minutes }}
+    # The only write: one file, to the default branch, guarded as the action's
+    # header says.
+    permissions:
+      contents: write
+    outputs:
+      changed: ${{ steps.ratchet.outputs.changed }}
+      pushed: ${{ steps.ratchet.outputs.pushed }}
+    steps:
+      # The token stays in .git/config: the push needs it.
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 1
+
+      # Before the coverage run, so a run started on another branch fails in
+      # seconds rather than after the suite. The push step checks again, on
+      # the commit itself. The default branch comes from the event, and from
+      # origin when the event does not name it, as on a schedule.
+      - name: Refuse to run off the default branch
+        id: branch
+        shell: bash
+        env:
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          set -euo pipefail
+          default=$DEFAULT_BRANCH
+          if [ -z "$default" ]; then
+            default=$(git ls-remote --symref origin HEAD | sed -n 's|^ref: refs/heads/\(.*\)[[:space:]]HEAD$|\1|p')
+          fi
+          if [ -z "$default" ]; then
+            echo "::error::Could not learn the default branch, from the event or from origin."
+            exit 1
+          fi
+          if [ "${GITHUB_REF:-}" != "refs/heads/${default}" ]; then
+            echo "::error::This workflow raises and pushes ${default}'s coverage baseline, and this run is on ${GITHUB_REF:-an unknown ref}. Start it on ${default}."
+            exit 1
+          fi
+          echo "default-branch=$default" >> "$GITHUB_OUTPUT"
+
+      - name: Set up the Nx workspace
+        id: nx
+        uses: monkilabs/.github/actions/setup-nx@2c3e6aaf94a2b1af6a31cb205401d4997c9c9c5c # monkilabs/.github#7
+        with:
+          node-version: ${{ inputs.node-version }}
+          node-version-file: ${{ inputs.node-version-file }}
+          dependency-cache: ${{ inputs.dependency-cache }}
+          nx-cache-key-prefix: ${{ inputs.cache-key-prefix }}
+
+      # Each line is checked before it reaches GITHUB_ENV, so a stray line
+      # cannot open a multi-line value (NAME<<DELIMITER) that swallows the rest.
+      - name: Add the caller's environment
+        if: inputs.env != ''
+        shell: bash
+        env:
+          EXTRA_ENV: ${{ inputs.env }}
+        run: |
+          n=0
+          while IFS= read -r line || [ -n "$line" ]; do
+            n=$((n + 1))
+            if [ -z "${line//[[:space:]]/}" ]; then continue; fi
+            if [[ ! $line =~ ^[A-Za-z_][A-Za-z0-9_]*= ]]; then
+              echo "::error::Line $n of the env input is not NAME=value."
+              exit 1
+            fi
+            printf '%s\n' "$line" >> "$GITHUB_ENV"
+            echo "Set ${line%%=*}"
+          done <<< "$EXTRA_ENV"
+
+      # The command comes from the caller's workflow file, so it is the
+      # caller's own code; it reaches the shell through the environment, never
+      # spliced into this script.
+      - name: Run the coverage command
+        shell: bash
+        env:
+          COVERAGE_COMMAND: ${{ inputs.coverage-command }}
+        run: |
+          if [ -z "${COVERAGE_COMMAND//[[:space:]]/}" ]; then
+            echo "::error::The coverage-command input is empty, so nothing would be measured."
+            exit 1
+          fi
+          echo "Running: $COVERAGE_COMMAND"
+          eval "$COVERAGE_COMMAND"
+
+      - name: Raise the baseline and push it
+        id: ratchet
+        uses: monkilabs/.github/actions/coverage-ratchet@cc29a659b5d4f130cd68f48348cc5e8a33e52b54 # monkilabs/.github#11
+        with:
+          mode: ratchet
+          baseline: ${{ inputs.baseline }}
+          coverage-dir: ${{ inputs.coverage-dir }}
+          policy: ${{ inputs.policy }}
+          tolerance: ${{ inputs.tolerance }}
+          push: 'true'
+          commit-message: ${{ inputs.commit-message }}
+          default-branch: ${{ steps.branch.outputs.default-branch }}
+
+      # After a failure too: Nx caches only the tasks that passed, and those
+      # are still worth keeping. This job runs only on the default branch,
+      # whose cache every pull request can read.
+      - name: Save the Nx cache
+        if: ${{ !cancelled() && steps.nx.outputs.nx-cache-key != '' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            .nx/cache
+            .nx/workspace-data
+          key: ${{ steps.nx.outputs.nx-cache-key }}
