@@ -31,6 +31,8 @@ repository root: neither has a working-directory input.
 | [`smoke-check`](#smoke-check) | composite action | Probes a deployed web app and its Convex backend, and fails naming every problem |
 | `notify-webhook` | composite action | Posts a message to a webhook; see the header of `actions/notify-webhook/action.yml` |
 | `secret-scan.yml` | reusable workflow | Scans commits for secrets; see the header of `.github/workflows/secret-scan.yml` |
+| [`coverage-ratchet`](#coverage-ratchet) | composite action | Checks each project's coverage against a committed baseline file, or raises the baseline and pushes it |
+| [`coverage-ratchet.yml`](#coverage-ratchetyml) | reusable workflow | After a merge, measures every project and pushes the raised coverage baseline |
 
 ## nx-ci.yml
 
@@ -443,6 +445,222 @@ Outputs: none. Secrets: none. Permissions: none beyond the job's.
           site-url: ${{ vars.NEXT_PUBLIC_SITE_URL }}
           convex-url: ${{ vars.NEXT_PUBLIC_CONVEX_URL }}
           convex-query: health:ping
+```
+
+## coverage-ratchet
+
+`actions/coverage-ratchet` and `.github/workflows/coverage-ratchet.yml`. Hold
+each project's test coverage to a committed baseline file, so coverage can
+only go up. The action has two modes:
+
+- `check`, in a pull request's test job after its coverage run, fails naming
+  every project and metric that fell below the baseline, and writes nothing.
+  An improvement never fails.
+- `ratchet`, on the default branch after each merge, makes the same checks,
+  then rewrites the baseline upward to what was measured, never lower. With
+  `push: true` it commits the file and pushes it to the default branch.
+
+The reusable workflow is that post-merge job: checkout, setup-nx, your
+coverage command, the action in ratchet mode with `push`, then the Nx cache
+saved. A job that needs its own setup before the tests (a generated file, a
+secret) uses the action directly, with `mode: ratchet` and `push: true`. The
+headers of `actions/coverage-ratchet/action.yml` and `coverage-ratchet.mjs`
+say why each rule is there.
+
+What it reads:
+
+- **The baseline**, JSON mapping each project to its `lines`, `statements`,
+  `branches` and `functions` percentages. It must exist: commit it holding
+  `{}` to start, and the first ratchet fills it. Nothing else may write it.
+- **The coverage summaries**: each project's Istanbul json-summary
+  (`coverage-summary.json`, from Jest's or Vitest's `json-summary` reporter)
+  in a directory named for the project, at any depth under `coverage-dir`.
+  `coverage/apps/web/coverage-summary.json` is the project `web`, which is
+  what a Jest `coverageDirectory` of `coverage/<project root>` gives. Two
+  summaries in directories of the same name fail.
+- **The policy**, optional. Every metric of every project must be at
+  `target` or better, unless the project lists that metric under
+  `exemptions` with a reason. Keys other than these two are ignored, which
+  leaves room for a `"//"` comment. When an exempt metric reaches the
+  target, a notice says to take it out.
+
+```json
+{
+  "target": 95,
+  "exemptions": {
+    "web": { "metrics": ["branches"], "reason": "What is untested, and what gets it there." }
+  }
+}
+```
+
+The rules, in both modes:
+
+- A metric more than `tolerance` points below its baseline fails, and so
+  does one below the policy's target. A dip inside the tolerance passes and
+  never lowers the baseline.
+- A project whose baseline records coverage must produce a summary with
+  numbers. Deleting every test of a project under `passWithNoTests` writes a
+  summary of "Unknown"s, and that fails; so does a missing summary. A project
+  that never had coverage (all zeros) is exempt.
+- A project the baseline has not seen gets its entry from its first summary.
+
+**The floor.** In a pull request the baseline file is the pull request's own
+copy, so it could lower a number, or delete a project's entry, and pass.
+`floor-from-default-branch: true` reads the default branch's copy as of the
+commit HEAD left it, through the API, and holds every metric to the higher
+of the two. A baseline file below it fails even when no project was
+measured, since a change to that file alone affects no project. That commit
+is the one whose code the run measured: on a branch tip, where the branch
+was cut (or last merged the default branch); on a pull request's merge
+commit, the default branch's tip. Where the default branch had no baseline
+yet, a warning says so and no floor applies. `floor` takes a file an earlier
+step wrote instead.
+
+Inputs:
+
+| Input | Default | Meaning |
+| --- | --- | --- |
+| `mode` | required | `check` or `ratchet`. |
+| `baseline` | `coverage-baseline.json` | The baseline file. |
+| `coverage-dir` | `coverage` | The directory the summaries are under. |
+| `policy` | empty | The policy file. Empty: no policy. |
+| `projects` | `all` | The projects this run measured, separated by spaces, commas or newlines; empty means none. Each one the baseline records coverage for must have a summary. `all`: every project in the baseline and the floor. A project with a summary is checked whether listed or not. |
+| `floor` | empty | Check mode. A baseline file the change cannot edit. |
+| `floor-from-default-branch` | `false` | Check mode. `true` reads the floor from the default branch, as above. Not with `floor`. |
+| `tolerance` | `0.3` | Points a metric may read below the baseline or the target before it fails. V8's branch counts differ slightly between platforms. |
+| `push` | `false` | Ratchet mode. `true` commits a raised baseline and pushes it to the default branch. |
+| `commit-message` | `chore: ratchet coverage baseline` | That commit's message. |
+| `default-branch` | from the event | Empty, as on a schedule, asks GitHub. |
+| `github-token` | the job's token | Read only with `floor-from-default-branch`. |
+
+Outputs: `changed`, `true` when ratchet mode rewrote the baseline, and
+`pushed`, `true` when `push` pushed it. Secrets: none. Permissions: `contents:
+read` for check mode; `contents: write` for `push`, with a checkout that kept
+its credentials (the default). The step summary gets a table of every
+project checked. Runs on the job's Node, 20 or later.
+
+`push` refuses unless the run is on the default branch and HEAD is the commit
+the run was started for, so a run started by hand on another branch cannot
+push that branch's commits along with the baseline. A rejected push is
+retried, three attempts in all, while the default branch has not moved; once
+it has, the run stops quietly and leaves the ratchet to the newer commit's
+run.
+
+### Check mode in a pull request's test job
+
+Measure with a cacheable `coverage` target, then name the projects that ran,
+so the ones a pull request does not affect are not failed for having no
+summary:
+
+```yaml
+jobs:
+  test:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      # ...checkout and setup-nx, as in the setup-nx section...
+
+      - name: Measure the affected projects' coverage
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        run: npx nx affected -t coverage --base="origin/$BASE_REF" --head=HEAD
+
+      - name: Name the projects measured
+        id: measured
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          {
+            echo 'projects<<END_OF_PROJECTS'
+            npx nx show projects --affected --withTarget=coverage --base="origin/$BASE_REF" --head=HEAD
+            echo 'END_OF_PROJECTS'
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Check coverage against the baseline
+        uses: monkilabs/.github/actions/coverage-ratchet@<sha> # v1.0.0
+        with:
+          mode: check
+          projects: ${{ steps.measured.outputs.projects }}
+          policy: coverage-policy.json
+          floor-from-default-branch: true
+```
+
+### coverage-ratchet.yml
+
+One job, `Ratchet`. It refuses to start on any branch but the default, then
+runs your coverage command, which should measure every project without the Nx
+cache (`nx run-many -t coverage --skip-nx-cache`): this run is the source of
+the committed numbers, and `nx affected` on a shallow checkout of a push can
+select nothing and stay green.
+
+Inputs:
+
+| Input | Default | Meaning |
+| --- | --- | --- |
+| `coverage-command` | required | Writes every project's coverage summary. |
+| `baseline` | `coverage-baseline.json` | As in the action. |
+| `coverage-dir` | `coverage` | As in the action. |
+| `policy` | empty | As in the action. |
+| `tolerance` | `0.3` | As in the action. |
+| `commit-message` | `chore: ratchet coverage baseline` | As in the action. |
+| `runner` | `ubuntu-24.04-arm` | Runner label. |
+| `timeout-minutes` | `20` | The job's time limit. |
+| `node-version` | empty | A Node version spec, such as `24`. Wins over `node-version-file`. |
+| `node-version-file` | `.nvmrc` | The file that names the Node version. |
+| `dependency-cache` | `npm` | `npm` or `node-modules`, as in `setup-nx`. |
+| `cache-key-prefix` | `coverage-ratchet` | The Nx cache key's prefix. Empty: no Nx cache. |
+| `env` | empty | Extra environment for the coverage command, one `NAME=value` per line. Not for secrets. |
+
+Outputs: `changed` and `pushed`, as in the action. Secrets: none.
+Permissions: the calling job must grant `contents: write`; with less, the run
+fails to start. If the default branch is protected, let GitHub Actions bypass
+the rule that blocks the push, or the push fails after three attempts and
+says so. That bypass belongs to GitHub Actions, not to this workflow: any run
+in the repository can use it, and a run uses the workflow file of its own
+ref, so a branch that edits a workflow can push past the rule. Grant it only
+if everyone who can push a branch may change the default branch without
+review.
+
+Concurrency is yours, and needed: one group with `cancel-in-progress: true`,
+so two runs never race on the push. A newer merge cancels the older run,
+whose numbers would describe a commit the default branch has moved past.
+Trigger it on the paths that change coverage, the baseline and the policy
+included.
+
+```yaml
+name: Coverage ratchet
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'apps/**'
+      - 'packages/**'
+      - 'package-lock.json'
+      - 'coverage-baseline.json'
+      - 'coverage-policy.json'
+  workflow_dispatch:
+
+concurrency:
+  group: coverage-ratchet
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  ratchet:
+    permissions:
+      contents: write
+    uses: monkilabs/.github/.github/workflows/coverage-ratchet.yml@<sha> # v1.0.0
+    with:
+      coverage-command: npx nx run-many -t coverage --skip-nx-cache
+      policy: coverage-policy.json
+      node-version: '24'
+      env: |
+        NODE_OPTIONS=--max-old-space-size=4096
 ```
 
 ## Tests

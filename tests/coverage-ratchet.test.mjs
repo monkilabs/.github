@@ -12,9 +12,10 @@ import { createServer } from 'node:http';
 import path from 'node:path';
 import { afterEach, describe, it } from 'node:test';
 import { main } from '../actions/coverage-ratchet/coverage-ratchet.mjs';
-import { INSTANT_SLEEP, REPO_ROOT, cleanUp, findStep, readAction, runStep, scratchDir } from './harness.mjs';
+import { INSTANT_SLEEP, REPO_ROOT, cleanUp, findJobStep, findStep, readAction, readWorkflow, runStep, scratchDir } from './harness.mjs';
 
 const action = readAction('coverage-ratchet');
+const workflow = readWorkflow('coverage-ratchet.yml');
 const ACTION_PATH = path.join(REPO_ROOT, 'actions', 'coverage-ratchet');
 const SCRIPT = path.join(ACTION_PATH, 'coverage-ratchet.mjs');
 
@@ -816,5 +817,101 @@ describe('coverage-ratchet: Commit and push the baseline', () => {
   it('runs only when push is true', () => {
     assert.equal(step.if, "inputs.push == 'true'");
     assert.equal(step.env.CHANGED, '${{ steps.compare.outputs.changed }}');
+  });
+});
+
+describe('coverage-ratchet.yml: the reusable post-merge job', () => {
+  const job = workflow.jobs.ratchet;
+  const step = (name) => job.steps.find((s) => s.name === name);
+
+  it('asks for contents: write on its one job, and read elsewhere', () => {
+    assert.deepEqual(workflow.permissions, { contents: 'read' });
+    assert.deepEqual(job.permissions, { contents: 'write' });
+    assert.equal(job['timeout-minutes'], '${{ inputs.timeout-minutes }}');
+    // PyYAML reads the key `on` as the boolean true; yq keeps it.
+    const on = workflow.on ?? workflow.true;
+    assert.equal(on.workflow_call.inputs['coverage-command'].required, true);
+  });
+
+  it('pins every action by commit SHA, this repository\'s own included', () => {
+    for (const s of job.steps.filter((s) => s.uses)) assert.match(s.uses, /^[\w.-]+\/[\w./-]+@[0-9a-f]{40}$/, s.uses);
+  });
+
+  // An input spliced into a script is code the shell runs; through `env:` it
+  // is only a value.
+  it('splices no expression into a script', () => {
+    for (const s of job.steps.filter((s) => s.run)) assert.doesNotMatch(s.run, /\$\{\{/, s.name);
+  });
+
+  it('raises and pushes with the action, on the branch the guard confirmed', () => {
+    const ratchetStep = step('Raise the baseline and push it');
+    assert.match(ratchetStep.uses, /^monkilabs\/\.github\/actions\/coverage-ratchet@/);
+    assert.equal(ratchetStep.with.mode, 'ratchet');
+    assert.equal(ratchetStep.with.push, 'true');
+    assert.equal(ratchetStep.with['default-branch'], '${{ steps.branch.outputs.default-branch }}');
+    for (const input of ['baseline', 'coverage-dir', 'policy', 'tolerance', 'commit-message']) {
+      assert.equal(ratchetStep.with[input], `\${{ inputs.${input} }}`);
+    }
+  });
+
+  it('runs the steps in order: checkout, guard, setup, coverage, ratchet, cache', () => {
+    assert.deepEqual(job.steps.map((s) => s.name), [
+      'Checkout',
+      'Refuse to run off the default branch',
+      'Set up the Nx workspace',
+      "Add the caller's environment",
+      'Run the coverage command',
+      'Raise the baseline and push it',
+      'Save the Nx cache',
+    ]);
+    assert.equal(step('Checkout').with['persist-credentials'], undefined, 'the push needs the token in .git/config');
+  });
+
+  describe('Refuse to run off the default branch', () => {
+    const guard = findJobStep(workflow, 'ratchet', 'Refuse to run off the default branch');
+
+    it('passes on the default branch and names it', () => {
+      const r = runStep(guard, { env: { DEFAULT_BRANCH: 'main', GITHUB_REF: 'refs/heads/main' } });
+      assert.equal(r.code, 0, r.out);
+      assert.match(r.output, /^default-branch=main$/m);
+    });
+
+    it('fails on any other ref, before the coverage run', () => {
+      const r = runStep(guard, { env: { DEFAULT_BRANCH: 'main', GITHUB_REF: 'refs/heads/feature' } });
+      assert.equal(r.code, 1);
+      assert.match(r.out, /::error::This workflow raises and pushes main's coverage baseline, and this run is on refs\/heads\/feature/);
+    });
+
+    it('learns the default branch from origin when the event does not name it', () => {
+      const root = scratchDir('ratchet-guard-');
+      const origin = path.join(root, 'origin.git');
+      git(root, 'init', '-q', '--bare', '-b', 'trunk', origin);
+      const clone = path.join(root, 'clone');
+      git(root, 'clone', '-q', origin, clone);
+      git(clone, 'checkout', '-q', '-b', 'trunk');
+      git(clone, 'commit', '-q', '--allow-empty', '-m', 'start');
+      git(clone, 'push', '-q', 'origin', 'trunk');
+      const r = runStep(guard, { cwd: clone, env: { DEFAULT_BRANCH: '', GITHUB_REF: 'refs/heads/trunk' } });
+      assert.equal(r.code, 0, r.out);
+      assert.match(r.output, /^default-branch=trunk$/m);
+    });
+  });
+
+  describe('Run the coverage command', () => {
+    const run = findJobStep(workflow, 'ratchet', 'Run the coverage command');
+
+    it("runs the caller's command, and fails when it fails", () => {
+      const root = scratchDir('ratchet-command-');
+      const ok = runStep(run, { cwd: root, env: { COVERAGE_COMMAND: 'mkdir -p coverage/web && echo measured > coverage/web/marker' } });
+      assert.equal(ok.code, 0, ok.out);
+      assert.equal(readFileSync(path.join(root, 'coverage/web/marker'), 'utf8'), 'measured\n');
+      assert.equal(runStep(run, { cwd: root, env: { COVERAGE_COMMAND: 'echo tests failed; false' } }).code, 1);
+    });
+
+    it('refuses an empty command, which would measure nothing', () => {
+      const r = runStep(run, { env: { COVERAGE_COMMAND: '  ' } });
+      assert.equal(r.code, 1);
+      assert.match(r.out, /coverage-command input is empty/);
+    });
   });
 });
