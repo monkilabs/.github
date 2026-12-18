@@ -23,14 +23,20 @@ repository root: neither has a working-directory input.
 | --- | --- | --- |
 | [`nx-ci.yml`](#nx-ciyml) | reusable workflow | Lints, typechecks, tests and builds the Nx projects a change affects |
 | [`setup-nx`](#setup-nx) | composite action | Base branch, Node, npm dependencies and the Nx cache for a CI job |
+| [`convex-e2e.yml`](#convex-e2eyml) | reusable workflow | Runs the Playwright e2e projects a change affects against a throwaway Convex backend, and fails when they ran no test |
+| [`convex-local-backend`](#convex-local-backend) | composite action | Starts a throwaway Convex backend in the job, pushes the functions to it, and exposes its URL and admin key |
+| [`e2e-gate`](#e2e-gate) | composite action | Decides which Nx e2e projects a change affects before setup, and fails when a chosen one ran no test |
 | [`pin-check.yml`](#pin-checkyml) | reusable workflow | Fails when an action is not pinned to a commit SHA with a version comment |
 | [`docker-check.yml`](#docker-checkyml) | reusable workflow | Builds a Dockerfile on a pull request, pushing nothing |
+| [`i18n-check.yml`](#i18n-checkyml) | reusable workflow and composite action | Checks next-intl JSON catalogs against the source locale: keys, empty messages, ICU syntax and arguments |
 | [`build-web-image`](#build-web-image) | composite action | Builds a web image natively, pushes it to GHCR by digest and signs the digest with keyless cosign |
 | [`deploy-convex`](#deploy-convex) | composite action | Pushes Convex functions with a timeout and gateway-error retries, after an optional plane check |
 | [`deploy-dokku`](#deploy-dokku) | composite action | Verifies an image's signature and deploys it to a Dokku app by digest over SSH |
 | [`smoke-check`](#smoke-check) | composite action | Probes a deployed web app and its Convex backend, and fails naming every problem |
 | `notify-webhook` | composite action | Posts a message to a webhook; see the header of `actions/notify-webhook/action.yml` |
 | `secret-scan.yml` | reusable workflow | Scans commits for secrets; see the header of `.github/workflows/secret-scan.yml` |
+| [`coverage-ratchet`](#coverage-ratchet) | composite action | Checks each project's coverage against a committed baseline file, or raises the baseline and pushes it |
+| [`coverage-ratchet.yml`](#coverage-ratchetyml) | reusable workflow | After a merge, measures every project and pushes the raised coverage baseline |
 
 ## nx-ci.yml
 
@@ -148,6 +154,279 @@ jobs:
           key: ${{ steps.nx.outputs.nx-cache-key }}
 ```
 
+## convex-e2e.yml
+
+`.github/workflows/convex-e2e.yml`. One job, `Playwright`: the Playwright e2e
+projects a change affects, against a throwaway Convex backend started inside
+the job. In order: the gate's files stage (git only, so a change to CI files
+alone costs a checkout and seconds), setup-nx, the gate's nx stage, the
+backend with the checkout's functions, your `prepare-command`, the Playwright
+browsers (cached per Playwright version and browser set), your
+`build-command`, the chosen projects' e2e target, by name and uncached, and
+the check that each ran a test. The reports are uploaded when the job fails.
+Built on [`e2e-gate`](#e2e-gate) and
+[`convex-local-backend`](#convex-local-backend). A job with steps of its own
+(two projects that need different environments, a second lane against a stub,
+a check between the build and the run) uses those directly: a reusable
+workflow cannot take steps.
+
+Each e2e project's Playwright config must write a JSON report in CI to
+`report-path` (see [`e2e-gate`](#e2e-gate)). The calling workflow's file
+counts as machinery: a change to it runs every e2e project. No Nx cache is
+restored or saved.
+
+Inputs:
+
+| Input | Default | Meaning |
+| --- | --- | --- |
+| `build-command` | empty | Builds what the specs serve, such as `npx nx build web --skip-nx-cache`. Runs after the backend and the browsers, with the backend's URL in the variables `convex-url-env` names. Empty: no build step. |
+| `prepare-command` | empty | Runs after the backend is up, before the browsers and the build: seed data, fakes of outside services, files the build reads. `npx convex run` reaches the backend. |
+| `target` | `e2e` | The e2e target. The gate chooses among the projects that have it. |
+| `configuration` | empty | The target's configuration, such as `ci`. Empty: the target's default. |
+| `e2e-args` | empty | Arguments for Playwright after `--`, such as `--max-failures=5`. Split on spaces. |
+| `parallel` | `1` | How many e2e projects run at once. Each usually starts the app on the same port. |
+| `browsers` | `chromium` | Playwright browsers to install, separated by spaces. |
+| `all-projects` | `false` | Run every e2e project, whatever changed. Off a pull request, every project runs anyway. |
+| `machinery` | empty | Regular expressions, one per line, for files that decide how E2E runs but that no e2e project owns. A change to one runs every e2e project. |
+| `skip` | `^\.github/` | Regular expressions, one per line. When every changed file matches one, E2E is skipped. |
+| `scope-command` | empty | As in [`e2e-gate`](#e2e-gate): prints `all <reason>` or `affected <reason>`. |
+| `env` | empty | Extra environment for every step from the backend on, one `NAME=value` per line. Not for secrets. |
+| `convex-url-env` | empty | Variables to set to the backend's URL, such as `NEXT_PUBLIC_CONVEX_URL VITE_CONVEX_URL`. |
+| `convex-site-url-env` | empty | Variables to set to its HTTP actions URL. |
+| `convex-env` | empty | Variables to set on the backend before the push, one `NAME=value` per line. Not for secrets. |
+| `convex-auth-keys` | `false` | Sets `JWT_PRIVATE_KEY` and `JWKS` on the backend, a key pair made for this run, for Convex Auth. |
+| `convex-version` | empty | The backend version. Empty: the latest. |
+| `convex-function-logs` | `false` | Streams the functions' logs and prints them when the job fails. |
+| `report-path` | `dist/.playwright/apps/{project}/results.json` | Where each project's JSON report is; `{project}` stands for the project. |
+| `report-dir` | `dist/.playwright/apps/` | The directory uploaded when the job fails. |
+| `artifact-name` | `playwright-report` | The uploaded report's name. Give each call its own when one workflow calls this twice. |
+| `runner` | `ubuntu-24.04-arm` | Runner label. |
+| `timeout-minutes` | `20` | The job's time limit. |
+| `node-version` | empty | A Node version spec, such as `24`. Wins over `node-version-file`. |
+| `node-version-file` | `.nvmrc` | The file that names the Node version. |
+| `dependency-cache` | `npm` | `npm` or `node-modules`, as in `setup-nx`. |
+
+Secrets: one, `secret-env`, optional. A reusable workflow reads only the
+secrets it names, and `secrets: inherit` would hand every secret you have to a
+shared job, so you compose this one from your own secrets, one `NAME=value`
+per line, as below. The first step masks each value. The prepare, build and
+test steps export them to your commands and unset the variable that carried
+them; they are never written to the job's environment, so setup-nx, the
+caches, the backend action and the upload never get them. Limits:
+
+- A value cannot hold a line break; such a secret is refused. Store a PEM key
+  on one line, or base64-encoded, and decode it in your command.
+- An empty value, which is what a pull request from a fork or Dependabot
+  gets, leaves the variable unset. A command that needs it must check.
+- Every process your commands start inherits them, the app under test
+  included.
+- A secret your Convex functions read goes on the backend from
+  `prepare-command`, with `npx convex env set`, not in `convex-env`.
+
+Public values (a site URL, a test key) go in `env`, which is not masked.
+Permissions: `contents: read`. The check is named
+`<your job's name> / Playwright`.
+
+```yaml
+name: E2E
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+  push:
+    branches: [main]
+
+concurrency:
+  group: e2e-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  e2e:
+    name: E2E
+    if: github.event.pull_request.draft != true
+    uses: monkilabs/.github/.github/workflows/convex-e2e.yml@<sha> # v1.0.0
+    with:
+      convex-auth-keys: true
+      convex-env: |
+        SITE_URL=http://localhost:3000
+      convex-url-env: NEXT_PUBLIC_CONVEX_URL
+      prepare-command: npx convex run seed:e2e
+      build-command: npx nx build web --skip-nx-cache
+      configuration: ci
+      machinery: |
+        ^convex/seed\.ts$
+      env: |
+        NEXT_PUBLIC_SITE_URL=http://localhost:3000
+    secrets:
+      secret-env: |
+        ANALYTICS_KEY=${{ secrets.ANALYTICS_KEY }}
+```
+
+## convex-local-backend
+
+`actions/convex-local-backend`. Starts a throwaway Convex backend inside the
+job, listening on 127.0.0.1 only, and pushes the checkout's functions to it, so
+E2E specs can sign in and write data with no deployment and no stored Convex
+secret. It runs the backend binary from Convex's GitHub release, the version
+the Convex CLI would download, and keeps it in the Actions cache once per
+version, runner OS and architecture. The instance secret is random for each
+run, and the admin key made from it is masked. The header of
+`actions/convex-local-backend/action.yml` lists the steps.
+
+Check out and install your dependencies first (setup-nx does both): the push
+runs the `convex` package from your `node_modules`, version 1.33 or later,
+whose `--env-file` reliably names the deployment. The push reads its
+deployment from that env file only, so neither a `.env.local` nor the job's
+environment can redirect it.
+Seed data, fakes of outside services and checks of your own are steps after
+this one; with `export-env`, their `npx convex run` reaches this backend.
+
+Runs on Linux and macOS runners, x64 and ARM, with Node 22.2 or later. Nothing
+to clean up on a GitHub-hosted runner, which stops a job's processes when the
+job ends. To free the ports sooner, kill the `pid` output, and
+`function-logs-pid` with `function-logs`. A failed run stops what it started.
+
+Inputs:
+
+| Input | Default | Meaning |
+| --- | --- | --- |
+| `version` | empty | The backend version, such as `precompiled-2026-12-17-eff3605`. Empty: the latest, as the Convex CLI resolves it. |
+| `port` | `3210` | The backend's port on 127.0.0.1. HTTP actions take the next one. |
+| `instance-name` | `e2e` | The instance name, the part of the admin key before the `\|`. |
+| `env` | empty | Variables to set on the backend before the push, one `NAME=value` per line. Not for secrets: it is part of your workflow file. |
+| `convex-auth-keys` | `false` | `true` sets `JWT_PRIVATE_KEY` and `JWKS`, a key pair made for this run, as Convex Auth reads them. |
+| `push` | `true` | `false` starts the backend without pushing the functions. |
+| `typecheck` | `disable` | The push's `--typecheck`: `enable`, `try` or `disable`. |
+| `push-timeout-seconds` | `300` | How long the push may run before it is stopped. |
+| `ready-timeout-seconds` | `120` | How long the backend may take to answer after it starts. |
+| `attempts` | `3` | Tries for the version lookup and for the download. |
+| `retry-seconds` | `20` | The pause before a retry, times the attempt number. |
+| `cache` | `true` | Keeps the binary in the Actions cache. |
+| `export-env` | `true` | Writes `CONVEX_SELF_HOSTED_URL` and `CONVEX_SELF_HOSTED_ADMIN_KEY` to the job's environment. Refuses when a deploy key or `CONVEX_DEPLOYMENT` is set, either of which would win over them. |
+| `url-env` | empty | Variables to set to the backend's URL for later steps, separated by spaces, such as `NEXT_PUBLIC_CONVEX_URL`. |
+| `site-url-env` | empty | Variables to set to its HTTP actions URL. |
+| `function-logs` | `false` | `true` streams the functions' logs to the `function-log-file` output. |
+
+Outputs: `url`, `site-url`, `admin-key` (masked), `env-file` (for
+`npx convex <command> --env-file <file>`), `version`, `pid`, `log-file`,
+`function-log-file` and `function-logs-pid`. Secrets: none; the admin key is
+made in the job. A secret your functions read goes on the backend in a step
+after this one, with `npx convex env set`. Permissions: `contents: read`.
+
+```yaml
+      - name: Start a throwaway Convex backend
+        id: backend
+        uses: monkilabs/.github/actions/convex-local-backend@<sha> # v1.0.0
+        with:
+          convex-auth-keys: true
+          env: |
+            SITE_URL=http://localhost:3000
+          url-env: NEXT_PUBLIC_CONVEX_URL
+
+      - name: Seed the backend
+        run: npx convex run seed:e2e
+
+      - name: Build the web app
+        run: npx nx build web --skip-nx-cache
+```
+
+## e2e-gate
+
+`actions/e2e-gate`. Decides which Nx e2e projects a change needs before the
+job pays for browsers and a build, and checks afterwards that each one ran a
+test, so an E2E check cannot go green having tested nothing. One call per
+stage:
+
+- `files`, before any setup, with git and the runner's Node only: `run` when
+  a machinery file changed (the calling workflow's file is one), `skip` when
+  every changed file matches `skip`, else `nx`. Off a pull request, every e2e
+  project runs.
+- `nx`, after setup-nx: names the e2e projects to run. All of them when the
+  files stage said `run` or the scope command printed `all`, else the ones
+  `nx show projects --affected` names; none is `skip`.
+- `ran`, after the run: each project in `projects` needs a Playwright JSON
+  report at `report-path` with a passed test. No report, or only skipped
+  tests, fails.
+
+Every answer it cannot reach cleanly (a failed fetch, an Nx error, a failing
+scope command) is `run`, and the reason goes to the job summary either way.
+Run the projects the nx stage names, by name and with `--skip-nx-cache`,
+rather than `nx affected` again: for a change to machinery alone, `nx affected`
+selects nothing and passes. Delete the reports before the run, so a stale one
+cannot pass the check. Each project's Playwright config needs a JSON reporter
+in CI, such as `['json', { outputFile: 'results.json' }]` written to
+`report-path`.
+
+Inputs:
+
+| Input | Default | Meaning |
+| --- | --- | --- |
+| `stage` | required | `files`, `nx` or `ran`. |
+| `base-ref` | the pull request's base | Fetched as `origin/<base-ref>`. Empty (not a pull request): every e2e project runs. |
+| `all-projects` | `false` | files, nx: `true` runs every e2e project, whatever changed. |
+| `machinery` | empty | files: regular expressions, one per line, for files that decide how E2E runs but that no project owns (the job's scripts, the seed, fakes of outside services). A change to one runs every e2e project. |
+| `workflow-ref` | the running workflow | files: its file counts as machinery. Empty: none. |
+| `skip` | `^\.github/` | files: regular expressions, one per line. When every changed file matches one: `skip`. |
+| `files-verdict` | `nx` | nx: the files stage's verdict. `run` names every e2e project without asking Nx. |
+| `target` | `e2e` | nx: the e2e target; the projects that have it are the ones the gate chooses from. |
+| `scope-command` | empty | nx: a command that prints `all <reason>` when the change affects every project (a root tool every project runs through but none imports) or `affected <reason>`. It reads `NX_BASE` and `NX_HEAD`. Failing, or printing anything else, runs every e2e project. |
+| `expected-projects` | empty | nx: the e2e projects your job runs, one step each, separated by spaces. Fails when Nx's list differs, so a new project cannot go unrun. |
+| `projects` | empty | ran: the projects that had to run, the nx stage's `projects` output. |
+| `only` | empty | ran: check only this project, and only when `projects` names it. For a job that runs each project in a step of its own. |
+| `report-path` | `dist/.playwright/apps/{project}/results.json` | ran: where each project's JSON report is; `{project}` stands for the project. |
+
+Outputs: `verdict` (`run`, `skip`, or `nx` from the files stage), `reason`,
+and from the nx stage `projects`, separated by spaces, and `projects-json`, the
+same as a JSON array. Secrets: none. Permissions: `contents: read`; the files
+stage fetches the base branch with the checkout's token.
+
+```yaml
+    steps:
+      - uses: actions/checkout@<sha> # v7.0.1
+        with:
+          fetch-depth: 1
+
+      - name: Classify the change for E2E
+        id: files
+        uses: monkilabs/.github/actions/e2e-gate@<sha> # v1.0.0
+        with:
+          stage: files
+          machinery: |
+            ^scripts/e2e-
+            ^convex/seed\.ts$
+
+      - name: Set up the Nx workspace
+        if: steps.files.outputs.verdict != 'skip'
+        uses: monkilabs/.github/actions/setup-nx@<sha> # v1.0.0
+
+      - name: Ask Nx which e2e projects run
+        id: gate
+        if: steps.files.outputs.verdict != 'skip'
+        uses: monkilabs/.github/actions/e2e-gate@<sha> # v1.0.0
+        with:
+          stage: nx
+          files-verdict: ${{ steps.files.outputs.verdict }}
+
+      # The backend, the browsers and the build, each with
+      # if: steps.gate.outputs.verdict == 'run'
+
+      - name: Run web-e2e
+        if: contains(fromJSON(steps.gate.outputs.projects-json || '[]'), 'web-e2e')
+        run: |
+          rm -f dist/.playwright/apps/web-e2e/results.json
+          npx nx run web-e2e:e2e --skip-nx-cache
+
+      - name: Check that E2E ran tests
+        if: steps.gate.outputs.verdict == 'run'
+        uses: monkilabs/.github/actions/e2e-gate@<sha> # v1.0.0
+        with:
+          stage: ran
+          projects: ${{ steps.gate.outputs.projects }}
+```
+
 ## pin-check.yml
 
 `.github/workflows/pin-check.yml`. Fails when a `uses:` line under your
@@ -222,6 +501,100 @@ jobs:
       file: apps/web/Dockerfile
       build-args: |
         NEXT_PUBLIC_SITE_URL=https://example.com
+```
+
+## i18n-check.yml
+
+`.github/workflows/i18n-check.yml`, built on the composite action
+`actions/i18n-check`. Checks next-intl JSON message catalogs against the
+source locale's, and fails with an annotation on the catalog line. One job on
+`ubuntu-slim`, `Translation catalogs`: it sets up Node and installs nothing.
+A job that already has a checkout (an Nx job, say) runs the action as a step
+instead, with the same inputs.
+
+It reads one file per locale (`messages/en.json`) or a folder per locale with
+a namespace per file (`messages/en/common.json` holds `common.*`), whichever
+the source locale uses. It fails:
+
+- a key the source has and a locale lacks, or one a locale has and the source
+  does not;
+- an empty message, or a value that is not a string (an array is left alone,
+  for `t.raw`);
+- a message next-intl cannot parse, such as a plural or select without
+  `other`;
+- a translation that adds or drops an argument or a rich-text tag, uses an
+  argument as another kind (a plain value where the source has a select or a
+  date), or gives a select other branches than the source's;
+- a key written twice in one object, or one with a dot in its name.
+
+A plain `{count}` in one language and a plural on it in another is accepted:
+which one a sentence needs depends on the language. A translation that leaves
+out a select is a warning, since its language may not make that choice.
+Plural branches are never compared with the source's; `plural-categories`
+checks them against each language's CLDR rules instead.
+
+The scan behind `unknown-keys` and `unused-keys` follows `useTranslations`,
+`getTranslations` and `createTranslator` calls with a literal namespace, and
+literal keys on them. It cannot see a translator made in a helper, which is
+what `dynamic-keys` is for; the header of `actions/i18n-check/usage.mjs` says
+what else it cannot see.
+
+Inputs:
+
+| Input | Default | Meaning |
+| --- | --- | --- |
+| `messages-dir` | required | The catalogs' directory, relative to the repository root. |
+| `source-locale` | `en` | The locale every other catalog is checked against. |
+| `allow-missing` | empty | Locales that may lack keys, or `*`: a catalog still being translated, in an app that falls back to the source. Their missing keys are counted, not failed. |
+| `ignore-keys` | empty | Key patterns left out of every check. `*` matches within one segment, `**` across segments: `legal.**`, `**.few`. |
+| `plural-categories` | `off` | `known`: no plural branch for a category the language lacks (`few` in German). `complete`: also a branch for each category a whole number selects (Czech `few` for 2 to 4). |
+| `locale-tags` | empty | For `plural-categories`: `locale=language` pairs for a locale named otherwise than its language's tag, such as `cz=cs`. An unknown name fails; another language's tag does not (`se` is Northern Sami, not Swedish), so map it. |
+| `source-dirs` | empty | For the two scans: the directories whose code reads the catalog. Tests, stories, `node_modules` and hidden folders are skipped. |
+| `unknown-keys` | `off` | `warn` or `error`: a literal key the code reads that the source catalog lacks. |
+| `unused-keys` | `off` | `warn` or `error`: a source key no code reads. |
+| `dynamic-keys` | empty | For `unused-keys`: key patterns the code reads where the scan cannot see, never reported unused. |
+| `node-version` | `24` | Workflow only: the Node version. The plural check reads the CLDR rules built into Node. |
+| `runner` | `ubuntu-slim` | Workflow only: runner label. |
+| `timeout-minutes` | `5` | Workflow only: the job's time limit. |
+
+Lists are separated by spaces or lines. Quote a pattern that starts with `*`
+(`ignore-keys: '**.few'`): YAML reads a bare `*` as an alias. One catalog
+directory per call: call it once for each. Outputs: none. Secrets: none. Permissions:
+`contents: read`. The action needs a checkout and Node 20 or later.
+
+```yaml
+name: Translations
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+    paths:
+      - 'apps/web/messages/**'
+      - 'apps/web/src/**'
+      - '.github/workflows/translations.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  catalogs:
+    if: github.event.pull_request.draft == false
+    uses: monkilabs/.github/.github/workflows/i18n-check.yml@<sha> # v1.0.0
+    with:
+      messages-dir: apps/web/messages
+      plural-categories: complete
+      locale-tags: cz=cs
+      source-dirs: apps/web/src
+      unknown-keys: error
+```
+
+As a step in a job of your own:
+
+```yaml
+      - name: Check the translation catalogs
+        uses: monkilabs/.github/actions/i18n-check@<sha> # v1.0.0
+        with:
+          messages-dir: apps/web/messages
 ```
 
 ## The deploy actions
@@ -445,12 +818,228 @@ Outputs: none. Secrets: none. Permissions: none beyond the job's.
           convex-query: health:ping
 ```
 
+## coverage-ratchet
+
+`actions/coverage-ratchet` and `.github/workflows/coverage-ratchet.yml`. Hold
+each project's test coverage to a committed baseline file, so coverage can
+only go up. The action has two modes:
+
+- `check`, in a pull request's test job after its coverage run, fails naming
+  every project and metric that fell below the baseline, and writes nothing.
+  An improvement never fails.
+- `ratchet`, on the default branch after each merge, makes the same checks,
+  then rewrites the baseline upward to what was measured, never lower. With
+  `push: true` it commits the file and pushes it to the default branch.
+
+The reusable workflow is that post-merge job: checkout, setup-nx, your
+coverage command, the action in ratchet mode with `push`, then the Nx cache
+saved. A job that needs its own setup before the tests (a generated file, a
+secret) uses the action directly, with `mode: ratchet` and `push: true`. The
+headers of `actions/coverage-ratchet/action.yml` and `coverage-ratchet.mjs`
+say why each rule is there.
+
+What it reads:
+
+- **The baseline**, JSON mapping each project to its `lines`, `statements`,
+  `branches` and `functions` percentages. It must exist: commit it holding
+  `{}` to start, and the first ratchet fills it. Nothing else may write it.
+- **The coverage summaries**: each project's Istanbul json-summary
+  (`coverage-summary.json`, from Jest's or Vitest's `json-summary` reporter)
+  in a directory named for the project, at any depth under `coverage-dir`.
+  `coverage/apps/web/coverage-summary.json` is the project `web`, which is
+  what a Jest `coverageDirectory` of `coverage/<project root>` gives. Two
+  summaries in directories of the same name fail.
+- **The policy**, optional. Every metric of every project must be at
+  `target` or better, unless the project lists that metric under
+  `exemptions` with a reason. Keys other than these two are ignored, which
+  leaves room for a `"//"` comment. When an exempt metric reaches the
+  target, a notice says to take it out.
+
+```json
+{
+  "target": 95,
+  "exemptions": {
+    "web": { "metrics": ["branches"], "reason": "What is untested, and what gets it there." }
+  }
+}
+```
+
+The rules, in both modes:
+
+- A metric more than `tolerance` points below its baseline fails, and so
+  does one below the policy's target. A dip inside the tolerance passes and
+  never lowers the baseline.
+- A project whose baseline records coverage must produce a summary with
+  numbers. Deleting every test of a project under `passWithNoTests` writes a
+  summary of "Unknown"s, and that fails; so does a missing summary. A project
+  that never had coverage (all zeros) is exempt.
+- A project the baseline has not seen gets its entry from its first summary.
+
+**The floor.** In a pull request the baseline file is the pull request's own
+copy, so it could lower a number, or delete a project's entry, and pass.
+`floor-from-default-branch: true` reads the default branch's copy as of the
+commit HEAD left it, through the API, and holds every metric to the higher
+of the two. A baseline file below it fails even when no project was
+measured, since a change to that file alone affects no project. That commit
+is the one whose code the run measured: on a branch tip, where the branch
+was cut (or last merged the default branch); on a pull request's merge
+commit, the default branch's tip. Where the default branch had no baseline
+yet, a warning says so and no floor applies. `floor` takes a file an earlier
+step wrote instead.
+
+Inputs:
+
+| Input | Default | Meaning |
+| --- | --- | --- |
+| `mode` | required | `check` or `ratchet`. |
+| `baseline` | `coverage-baseline.json` | The baseline file. |
+| `coverage-dir` | `coverage` | The directory the summaries are under. |
+| `policy` | empty | The policy file. Empty: no policy. |
+| `projects` | `all` | The projects this run measured, separated by spaces, commas or newlines, or as one JSON array; empty means none. Each one the baseline records coverage for must have a summary. `all`: every project in the baseline and the floor. A project with a summary is checked whether listed or not. |
+| `floor` | empty | Check mode. A baseline file the change cannot edit. |
+| `floor-from-default-branch` | `false` | Check mode. `true` reads the floor from the default branch, as above. Not with `floor`. |
+| `tolerance` | `0.3` | Points a metric may read below the baseline or the target before it fails. V8's branch counts differ slightly between platforms. |
+| `push` | `false` | Ratchet mode. `true` commits a raised baseline and pushes it to the default branch. |
+| `commit-message` | `chore: ratchet coverage baseline` | That commit's message. |
+| `default-branch` | from the event | Empty, as on a schedule, asks GitHub. |
+| `github-token` | the job's token | Read only with `floor-from-default-branch`. |
+
+Outputs: `changed`, `true` when ratchet mode rewrote the baseline, and
+`pushed`, `true` when `push` pushed it. Secrets: none. Permissions: `contents:
+read` for check mode; `contents: write` for `push`, with a checkout that kept
+its credentials (the default). The step summary gets a table of every
+project checked. Runs on the job's Node, 20 or later.
+
+`push` refuses unless the run is on the default branch and HEAD is the commit
+the run was started for, so a run started by hand on another branch cannot
+push that branch's commits along with the baseline. A rejected push is
+retried, three attempts in all, while the default branch has not moved; once
+it has, the run stops quietly and leaves the ratchet to the newer commit's
+run.
+
+### Check mode in a pull request's test job
+
+Measure with a cacheable `coverage` target, then name the projects that ran,
+so the ones a pull request does not affect are not failed for having no
+summary:
+
+```yaml
+jobs:
+  test:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      # ...checkout and setup-nx, as in the setup-nx section...
+
+      - name: Measure the affected projects' coverage
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        run: npx nx affected -t coverage --base="origin/$BASE_REF" --head=HEAD
+
+      - name: Name the projects measured
+        id: measured
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          {
+            echo 'projects<<END_OF_PROJECTS'
+            npx nx show projects --affected --withTarget=coverage --base="origin/$BASE_REF" --head=HEAD
+            echo 'END_OF_PROJECTS'
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Check coverage against the baseline
+        uses: monkilabs/.github/actions/coverage-ratchet@<sha> # v1.0.0
+        with:
+          mode: check
+          projects: ${{ steps.measured.outputs.projects }}
+          policy: coverage-policy.json
+          floor-from-default-branch: true
+```
+
+### coverage-ratchet.yml
+
+One job, `Ratchet`. It refuses to start on any branch but the default, then
+runs your coverage command, which should measure every project without the Nx
+cache (`nx run-many -t coverage --skip-nx-cache`): this run is the source of
+the committed numbers, and `nx affected` on a shallow checkout of a push can
+select nothing and stay green.
+
+Inputs:
+
+| Input | Default | Meaning |
+| --- | --- | --- |
+| `coverage-command` | required | Writes every project's coverage summary. |
+| `baseline` | `coverage-baseline.json` | As in the action. |
+| `coverage-dir` | `coverage` | As in the action. |
+| `policy` | empty | As in the action. |
+| `tolerance` | `0.3` | As in the action. |
+| `commit-message` | `chore: ratchet coverage baseline` | As in the action. |
+| `runner` | `ubuntu-24.04-arm` | Runner label. |
+| `timeout-minutes` | `20` | The job's time limit. |
+| `node-version` | empty | A Node version spec, such as `24`. Wins over `node-version-file`. |
+| `node-version-file` | `.nvmrc` | The file that names the Node version. |
+| `dependency-cache` | `npm` | `npm` or `node-modules`, as in `setup-nx`. |
+| `cache-key-prefix` | `coverage-ratchet` | The Nx cache key's prefix. Empty: no Nx cache. |
+| `env` | empty | Extra environment for the coverage command, one `NAME=value` per line. Not for secrets. |
+
+Outputs: `changed` and `pushed`, as in the action. Secrets: none.
+Permissions: the calling job must grant `contents: write`; with less, the run
+fails to start. If the default branch is protected, let GitHub Actions bypass
+the rule that blocks the push, or the push fails after three attempts and
+says so. That bypass belongs to GitHub Actions, not to this workflow: any run
+in the repository can use it, and a run uses the workflow file of its own
+ref, so a branch that edits a workflow can push past the rule. Grant it only
+if everyone who can push a branch may change the default branch without
+review.
+
+Concurrency is yours, and needed: one group with `cancel-in-progress: true`,
+so two runs never race on the push. A newer merge cancels the older run,
+whose numbers would describe a commit the default branch has moved past.
+Trigger it on the paths that change coverage, the baseline and the policy
+included.
+
+```yaml
+name: Coverage ratchet
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'apps/**'
+      - 'packages/**'
+      - 'package-lock.json'
+      - 'coverage-baseline.json'
+      - 'coverage-policy.json'
+  workflow_dispatch:
+
+concurrency:
+  group: coverage-ratchet
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  ratchet:
+    permissions:
+      contents: write
+    uses: monkilabs/.github/.github/workflows/coverage-ratchet.yml@<sha> # v1.0.0
+    with:
+      coverage-command: npx nx run-many -t coverage --skip-nx-cache
+      policy: coverage-policy.json
+      node-version: '24'
+      env: |
+        NODE_OPTIONS=--max-old-space-size=4096
+```
+
 ## Tests
 
 `.github/workflows/test-actions.yml` runs on every pull request: the tests in
 `tests/`, which run the actions' real steps with fake `ssh`, `curl`, `npx`,
 `docker`, `cosign` and `sleep`, and the pin check over `actions/`. To run the
-tests locally you need Node 22 or later, and `yq` or Python with PyYAML:
+tests locally you need Node 22.2 or later, and `yq` or Python with PyYAML:
 
 ```sh
 node --test tests/*.test.mjs

@@ -1,0 +1,121 @@
+# Checks next-intl JSON message catalogs against the source locale's, so a
+# catalog out of step fails the pull request that put it there. next-intl
+# itself says nothing at build time: a key a locale lacks renders its key path
+# or the app's fallback, and a translation that names an argument the code does
+# not pass renders nothing at all, in production, in that one language.
+#
+# WHAT FAILS, each an error annotation on the catalog line it is about:
+#   - a key the source has and a locale lacks, or one a locale has and the
+#     source does not;
+#   - an empty message, or a value that is not a string;
+#   - a message next-intl cannot parse, a plural or select without `other`
+#     among them;
+#   - a translation whose ICU arguments differ from the source's: an argument
+#     or rich-text tag it adds or drops, one it uses as another kind, a select
+#     whose branches differ;
+#   - a key written twice in one object (JSON keeps the last copy), or one
+#     with a dot in its name (next-intl reads a dot as nesting).
+# A plain {count} in one language and a plural on it in another is not a
+# difference: which one a sentence needs depends on the language. A
+# translation that leaves out a select is a warning, since a language may not
+# make that choice.
+#
+# OPTIONAL, OFF BY DEFAULT: plural branches checked against each language's
+# CLDR categories (plural-categories), keys the code reads that the source
+# lacks (unknown-keys), and keys no code reads (unused-keys). The last two scan
+# source-dirs for next-intl calls; the header of usage.mjs says what the scan
+# can and cannot see.
+#
+# CALLER'S JOB: check out first. Node 20 or later on PATH; nothing is
+# installed, and the scripts use only Node's standard library. Paths are
+# relative to the repository root.
+name: Check translation catalogs
+description: 'Check next-intl JSON catalogs against the source locale: missing and extra keys, empty messages, ICU syntax, and arguments that differ from the source. Optionally, plural forms by language and the keys the code reads.'
+
+inputs:
+  messages-dir:
+    description: >
+      The directory that holds the catalogs, relative to the repository root:
+      one file per locale (`<dir>/en.json`) or a folder per locale
+      (`<dir>/en/common.json`, a namespace per file).
+    required: true
+  source-locale:
+    description: The locale every other catalog is checked against.
+    required: false
+    default: en
+  allow-missing:
+    description: >
+      Locales that may lack keys, separated by spaces or lines, or `*` for all:
+      a catalog still being translated, in an app that falls back to the
+      source. Their missing keys are counted, not failed; everything else is
+      still checked.
+    required: false
+    default: ''
+  ignore-keys:
+    description: >
+      Key patterns left out of every check, separated by spaces or lines. `*`
+      matches within one segment, `**` across segments: `legal.**`, `**.few`.
+    required: false
+    default: ''
+  plural-categories:
+    description: >
+      `off`, `known` or `complete`. `known` fails a plural branch for a
+      category the locale's language does not have (`few` in German).
+      `complete` also fails a plural without a branch for each category a
+      whole number selects in that language (Czech `few` for 2 to 4).
+    required: false
+    default: 'off'
+  locale-tags:
+    description: >
+      For plural-categories: `locale=language` pairs, separated by spaces or
+      lines, for a locale whose name is not its language's tag (`cz=cs`,
+      `se=sv`). A name Intl does not know fails; one that is another
+      language's tag (`se` is Northern Sami) is checked as that language.
+    required: false
+    default: ''
+  source-dirs:
+    description: >
+      For unknown-keys and unused-keys: the directories whose code reads the
+      catalog, separated by spaces or lines. Tests, stories, node_modules and
+      hidden folders are skipped.
+    required: false
+    default: ''
+  unknown-keys:
+    description: >
+      `off`, `warn` or `error`: report a literal key the code reads, on a
+      translator with a literal namespace, that the source catalog lacks.
+    required: false
+    default: 'off'
+  unused-keys:
+    description: >
+      `off`, `warn` or `error`: report a source key no code reads. Keys a
+      computed key may read are not reported.
+    required: false
+    default: 'off'
+  dynamic-keys:
+    description: >
+      For unused-keys: key patterns the code reads in ways the scan cannot
+      see (a translator made in a helper, the raw catalog), never reported
+      unused. The same pattern syntax as ignore-keys.
+    required: false
+    default: ''
+
+runs:
+  using: composite
+  steps:
+    # The inputs reach the script through the environment, never through
+    # interpolation into the script: a pattern or path is text, not shell.
+    - name: Check the translation catalogs
+      shell: bash
+      env:
+        MESSAGES_DIR: ${{ inputs.messages-dir }}
+        SOURCE_LOCALE: ${{ inputs.source-locale }}
+        ALLOW_MISSING: ${{ inputs.allow-missing }}
+        IGNORE_KEYS: ${{ inputs.ignore-keys }}
+        PLURAL_CATEGORIES: ${{ inputs.plural-categories }}
+        LOCALE_TAGS: ${{ inputs.locale-tags }}
+        SOURCE_DIRS: ${{ inputs.source-dirs }}
+        UNKNOWN_KEYS: ${{ inputs.unknown-keys }}
+        UNUSED_KEYS: ${{ inputs.unused-keys }}
+        DYNAMIC_KEYS: ${{ inputs.dynamic-keys }}
+      run: node "${GITHUB_ACTION_PATH}/check.mjs"

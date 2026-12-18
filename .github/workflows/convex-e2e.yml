@@ -1,0 +1,428 @@
+# Reusable Playwright E2E against a throwaway Convex backend, in one job: the
+# e2e projects a change affects run against a local backend started inside
+# the job, so specs can sign in and write data without a deployment or a
+# stored Convex secret.
+#
+# IN ORDER. The gate's files stage (git only) answers before any setup, so a
+# change confined to CI files costs a checkout and seconds. Then the Nx
+# workspace, the gate's nx stage (which e2e projects), the backend (pushed
+# with the checkout's functions), your prepare command (seed data, fakes of
+# outside services), the Playwright browsers, your build command, the chosen
+# projects' e2e target, and the check that they ran tests. The report is
+# uploaded when anything fails.
+#
+# THE CHOSEN PROJECTS RUN BY NAME, never through `nx affected` again and never
+# from the Nx cache (actions/e2e-gate says why). Each project's Playwright
+# config must write a JSON report in CI to `report-path`: the check after the
+# run reads it, and a project with no report, or no passed test, fails the
+# job. No Nx cache is restored or saved: every Nx task here runs uncached.
+#
+# SECRETS. Pass the ones your commands need as one secret, `secret-env`, that
+# you compose from your own secrets, one NAME=value per line. Each value is
+# masked first. They are exported to the prepare, build and test steps only,
+# never written to the job's environment, so no other step and no
+# third-party action gets them. A value cannot hold a line break, and an
+# empty one (a pull request from a fork or Dependabot gets no secrets) leaves
+# the variable unset. Public values (a site URL, a test key) go in `env`.
+#
+# A JOB WITH STEPS OF ITS OWN (two e2e projects that need different
+# environments, a second lane against a stub, a check between the build and
+# the run) uses actions/e2e-gate and actions/convex-local-backend directly,
+# which this workflow is built on. A reusable workflow cannot take steps as
+# input.
+#
+# The calling workflow's file counts as E2E machinery: a change to it always
+# runs every e2e project. The check is named "<caller's job name> / Playwright".
+name: Convex E2E (reusable)
+
+on:
+  workflow_call:
+    inputs:
+      build-command:
+        description: "Builds what the specs serve, such as `npx nx build web --skip-nx-cache`. Runs after the backend, with its URL in the variables `convex-url-env` names. Empty: no build step."
+        required: false
+        type: string
+        default: ''
+      prepare-command:
+        description: "Runs after the backend is up and before the browsers and the build: seed data, start fakes of outside services, write files the build reads. `npx convex run` reaches the backend. Empty: none."
+        required: false
+        type: string
+        default: ''
+      target:
+        description: The e2e target. The gate chooses among the projects that have it.
+        required: false
+        type: string
+        default: e2e
+      configuration:
+        description: The target's configuration, such as `ci`. Empty runs the target's default.
+        required: false
+        type: string
+        default: ''
+      e2e-args:
+        description: Arguments for Playwright, after `--`, such as `--max-failures=5`. Split on spaces.
+        required: false
+        type: string
+        default: ''
+      parallel:
+        description: How many e2e projects run at once. One by default, since each usually starts the app on the same port.
+        required: false
+        type: number
+        default: 1
+      browsers:
+        description: Playwright browsers to install, separated by spaces.
+        required: false
+        type: string
+        default: chromium
+      all-projects:
+        description: Run every e2e project, whatever changed. Off a pull request, every project runs anyway.
+        required: false
+        type: boolean
+        default: false
+      machinery:
+        description: "Regular expressions, one per line, for files that decide how E2E runs but that no e2e project owns (scripts the prepare command runs, the seed). A change to one runs every e2e project."
+        required: false
+        type: string
+        default: ''
+      skip:
+        description: "Regular expressions, one per line. When every changed file matches one, E2E is skipped."
+        required: false
+        type: string
+        default: ^\.github/
+      scope-command:
+        description: "Prints `all <reason>` when a change affects every project though Nx's graph says otherwise, or `affected <reason>`; reads NX_BASE and NX_HEAD. Empty: Nx decides."
+        required: false
+        type: string
+        default: ''
+      env:
+        description: "Extra environment for every step from the backend on, one NAME=value per line. Not for secrets: the value is part of the caller's workflow file."
+        required: false
+        type: string
+        default: ''
+      convex-url-env:
+        description: "Variables to set to the backend's URL, such as `NEXT_PUBLIC_CONVEX_URL VITE_CONVEX_URL`."
+        required: false
+        type: string
+        default: ''
+      convex-site-url-env:
+        description: "Variables to set to the backend's HTTP actions URL."
+        required: false
+        type: string
+        default: ''
+      convex-env:
+        description: "Environment variables to set on the backend before the push, one NAME=value per line. Not for secrets."
+        required: false
+        type: string
+        default: ''
+      convex-auth-keys:
+        description: Set JWT_PRIVATE_KEY and JWKS on the backend, a key pair made for this run, for Convex Auth.
+        required: false
+        type: boolean
+        default: false
+      convex-version:
+        description: The backend version. Empty takes the latest.
+        required: false
+        type: string
+        default: ''
+      convex-function-logs:
+        description: Stream the functions' logs, and print them when the job fails.
+        required: false
+        type: boolean
+        default: false
+      report-path:
+        description: "Where each project's Playwright JSON report is; `{project}` stands for the project."
+        required: false
+        type: string
+        default: dist/.playwright/apps/{project}/results.json
+      report-dir:
+        description: The directory uploaded when the job fails.
+        required: false
+        type: string
+        default: dist/.playwright/apps/
+      artifact-name:
+        description: The uploaded report's name. Give each call its own when one workflow calls this twice.
+        required: false
+        type: string
+        default: playwright-report
+      runner:
+        description: Runner label.
+        required: false
+        type: string
+        default: ubuntu-24.04-arm
+      timeout-minutes:
+        description: The job's time limit.
+        required: false
+        type: number
+        default: 20
+      node-version:
+        description: A Node version spec, such as `24`. Wins over node-version-file.
+        required: false
+        type: string
+        default: ''
+      node-version-file:
+        description: The file that names the Node version.
+        required: false
+        type: string
+        default: .nvmrc
+      dependency-cache:
+        description: "'npm' or 'node-modules', as in setup-nx."
+        required: false
+        type: string
+        default: npm
+    secrets:
+      secret-env:
+        description: "Secrets for the prepare, build and test steps, one NAME=value per line, composed in the caller from its own secrets. Each value is masked."
+        required: false
+
+permissions:
+  contents: read
+
+jobs:
+  e2e:
+    name: Playwright
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: ${{ inputs.timeout-minutes }}
+    steps:
+      # The pull request's merge commit, actions/checkout's default: diffed
+      # against the base's tip it is exactly the pull request's change. The
+      # token stays in .git/config: the gate and setup-nx fetch the base.
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 1
+
+      # First, so nothing later can print a value: a composed secret is
+      # masked as a whole, not value by value. Checked here, exported only by
+      # the steps that run the caller's commands. Never the line itself in an
+      # error: it holds the value.
+      - name: Mask the secret environment
+        shell: bash
+        env:
+          SECRET_ENV: ${{ secrets.secret-env }}
+        run: |
+          n=0
+          while IFS= read -r line || [ -n "$line" ]; do
+            n=$((n + 1))
+            line=${line%$'\r'}
+            if [ -z "${line//[[:space:]]/}" ]; then continue; fi
+            if [[ ! $line =~ ^[A-Za-z_][A-Za-z0-9_]*= ]]; then
+              echo "::error::Line $n of the secret-env secret is not NAME=value."
+              exit 1
+            fi
+            value=${line#*=}
+            if [ -n "$value" ]; then
+              # The workflow command's own escapes, so a % in the value is masked as written.
+              value=${value//'%'/%25}
+              echo "::add-mask::$value"
+            fi
+          done <<< "$SECRET_ENV"
+
+      - name: Classify the change for E2E
+        id: files
+        uses: monkilabs/.github/actions/e2e-gate@fccccce9f4a4b52eed5d9d82894510bd6162cb68 # monkilabs/.github#11
+        with:
+          stage: files
+          all-projects: ${{ inputs.all-projects }}
+          machinery: ${{ inputs.machinery }}
+          skip: ${{ inputs.skip }}
+
+      - name: Set up the Nx workspace
+        if: steps.files.outputs.verdict != 'skip'
+        uses: monkilabs/.github/actions/setup-nx@2c3e6aaf94a2b1af6a31cb205401d4997c9c9c5c # monkilabs/.github#7
+        with:
+          node-version: ${{ inputs.node-version }}
+          node-version-file: ${{ inputs.node-version-file }}
+          dependency-cache: ${{ inputs.dependency-cache }}
+
+      - name: Ask Nx which e2e projects run
+        id: gate
+        if: steps.files.outputs.verdict != 'skip'
+        uses: monkilabs/.github/actions/e2e-gate@fccccce9f4a4b52eed5d9d82894510bd6162cb68 # monkilabs/.github#11
+        with:
+          stage: nx
+          files-verdict: ${{ steps.files.outputs.verdict }}
+          all-projects: ${{ inputs.all-projects }}
+          target: ${{ inputs.target }}
+          scope-command: ${{ inputs.scope-command }}
+
+      # Each line is checked before it reaches GITHUB_ENV, so a stray line
+      # cannot open a multi-line value (NAME<<DELIMITER) that swallows the rest.
+      - name: Add the caller's environment
+        if: steps.gate.outputs.verdict == 'run' && inputs.env != ''
+        shell: bash
+        env:
+          EXTRA_ENV: ${{ inputs.env }}
+        run: |
+          n=0
+          while IFS= read -r line || [ -n "$line" ]; do
+            n=$((n + 1))
+            if [ -z "${line//[[:space:]]/}" ]; then continue; fi
+            if [[ ! $line =~ ^[A-Za-z_][A-Za-z0-9_]*= ]]; then
+              echo "::error::Line $n of the env input is not NAME=value."
+              exit 1
+            fi
+            printf '%s\n' "$line" >> "$GITHUB_ENV"
+            echo "Set ${line%%=*}"
+          done <<< "$EXTRA_ENV"
+
+      - name: Start a throwaway Convex backend
+        id: backend
+        if: steps.gate.outputs.verdict == 'run'
+        uses: monkilabs/.github/actions/convex-local-backend@fccccce9f4a4b52eed5d9d82894510bd6162cb68 # monkilabs/.github#11
+        with:
+          version: ${{ inputs.convex-version }}
+          env: ${{ inputs.convex-env }}
+          convex-auth-keys: ${{ inputs.convex-auth-keys }}
+          url-env: ${{ inputs.convex-url-env }}
+          site-url-env: ${{ inputs.convex-site-url-env }}
+          function-logs: ${{ inputs.convex-function-logs }}
+
+      # The caller's command, from the environment rather than interpolated
+      # into this script. The secrets reach it and what it starts, and the
+      # variable that carried them all at once is gone before it runs.
+      - name: Prepare
+        if: steps.gate.outputs.verdict == 'run' && inputs.prepare-command != ''
+        shell: bash
+        env:
+          SECRET_ENV: ${{ secrets.secret-env }}
+          COMMAND: ${{ inputs.prepare-command }}
+        run: |
+          while IFS= read -r line || [ -n "$line" ]; do
+            line=${line%$'\r'}
+            case "$line" in *=?*) export "${line%%=*}=${line#*=}" ;; esac
+          done <<< "$SECRET_ENV"
+          unset SECRET_ENV
+          bash -eo pipefail -c "$COMMAND"
+
+      # @playwright/test is the dependency a project declares; playwright is
+      # the package it pulls in, version-locked to it.
+      - name: Resolve the Playwright version
+        id: playwright
+        if: steps.gate.outputs.verdict == 'run'
+        shell: bash
+        env:
+          BROWSERS: ${{ inputs.browsers }}
+        run: |
+          version=$(node -e '
+            for (const p of ["@playwright/test/package.json", "playwright/package.json"]) {
+              try { console.log(require(p).version); process.exit(0); } catch {}
+            }
+            process.exit(1);') || { echo "::error::Neither @playwright/test nor playwright is installed."; exit 1; }
+          read -ra browsers <<< "$BROWSERS"
+          if [ "${#browsers[@]}" -eq 0 ]; then
+            echo "::error::The browsers input is empty."
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "browsers=$(IFS=-; echo "${browsers[*]}")" >> "$GITHUB_OUTPUT"
+          echo "Playwright $version: ${browsers[*]}"
+
+      # The browser set is part of the key: an entry saved with Chromium alone
+      # would otherwise hit for a run that also needs WebKit, and skip its
+      # install.
+      - name: Restore the Playwright browsers
+        id: playwright-cache
+        if: steps.gate.outputs.verdict == 'run'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-${{ runner.os }}-${{ runner.arch }}-${{ steps.playwright.outputs.version }}-${{ steps.playwright.outputs.browsers }}
+
+      # The system libraries are not in ~/.cache/ms-playwright, so a cache hit
+      # still installs them.
+      - name: Install the Playwright browsers
+        if: steps.gate.outputs.verdict == 'run'
+        shell: bash
+        env:
+          BROWSERS: ${{ inputs.browsers }}
+          CACHE_HIT: ${{ steps.playwright-cache.outputs.cache-hit }}
+        run: |
+          read -ra browsers <<< "$BROWSERS"
+          if [ "$CACHE_HIT" = true ]; then
+            npx playwright install-deps "${browsers[@]}"
+          else
+            npx playwright install --with-deps "${browsers[@]}"
+          fi
+
+      - name: Build
+        if: steps.gate.outputs.verdict == 'run' && inputs.build-command != ''
+        shell: bash
+        env:
+          SECRET_ENV: ${{ secrets.secret-env }}
+          COMMAND: ${{ inputs.build-command }}
+        run: |
+          while IFS= read -r line || [ -n "$line" ]; do
+            line=${line%$'\r'}
+            case "$line" in *=?*) export "${line%%=*}=${line#*=}" ;; esac
+          done <<< "$SECRET_ENV"
+          unset SECRET_ENV
+          bash -eo pipefail -c "$COMMAND"
+
+      # The projects the gate chose, by name and uncached. Their reports are
+      # deleted first, so only this run's counts can reach the check below.
+      - name: Run the e2e projects
+        if: steps.gate.outputs.verdict == 'run'
+        shell: bash
+        env:
+          SECRET_ENV: ${{ secrets.secret-env }}
+          PROJECTS: ${{ steps.gate.outputs.projects }}
+          TARGET: ${{ inputs.target }}
+          CONFIGURATION: ${{ inputs.configuration }}
+          E2E_ARGS: ${{ inputs.e2e-args }}
+          PARALLEL: ${{ inputs.parallel }}
+          REPORT_PATH: ${{ inputs.report-path }}
+          FORCE_COLOR: '1'
+        run: |
+          while IFS= read -r line || [ -n "$line" ]; do
+            line=${line%$'\r'}
+            case "$line" in *=?*) export "${line%%=*}=${line#*=}" ;; esac
+          done <<< "$SECRET_ENV"
+          unset SECRET_ENV
+          read -ra projects <<< "$PROJECTS"
+          if [ "${#projects[@]}" -eq 0 ]; then
+            echo "::error::The gate's verdict is run, but it chose no e2e project."
+            exit 1
+          fi
+          for project in "${projects[@]}"; do
+            rm -f "${REPORT_PATH//\{project\}/$project}"
+          done
+          list=$(IFS=,; echo "${projects[*]}")
+          cmd=(npx nx run-many -t "$TARGET" -p "$list" --parallel="$PARALLEL" --skip-nx-cache --output-style=stream)
+          if [ -n "$CONFIGURATION" ]; then cmd+=(-c "$CONFIGURATION"); fi
+          read -ra args <<< "$E2E_ARGS"
+          if [ "${#args[@]}" -gt 0 ]; then cmd+=(-- "${args[@]}"); fi
+          echo "${cmd[*]}"
+          "${cmd[@]}"
+
+      # Keyed on the verdict, not on the run step's condition, so a mistake
+      # there cannot skip both.
+      - name: Check that E2E ran tests
+        if: steps.gate.outputs.verdict == 'run'
+        uses: monkilabs/.github/actions/e2e-gate@fccccce9f4a4b52eed5d9d82894510bd6162cb68 # monkilabs/.github#11
+        with:
+          stage: ran
+          projects: ${{ steps.gate.outputs.projects }}
+          report-path: ${{ inputs.report-path }}
+
+      - name: Show the backend's logs
+        if: failure() && steps.backend.outcome == 'success'
+        shell: bash
+        env:
+          LOG_FILE: ${{ steps.backend.outputs.log-file }}
+          FUNCTION_LOG_FILE: ${{ steps.backend.outputs.function-log-file }}
+        run: |
+          echo "::group::The backend's log"
+          tail -n 200 "$LOG_FILE" || true
+          echo "::endgroup::"
+          if [ -n "$FUNCTION_LOG_FILE" ]; then
+            echo "::group::The functions' log"
+            tail -n 500 "$FUNCTION_LOG_FILE" || true
+            echo "::endgroup::"
+          fi
+
+      - name: Upload the Playwright report
+        if: failure() && steps.gate.outputs.verdict == 'run'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ inputs.artifact-name }}
+          path: ${{ inputs.report-dir }}
+          retention-days: 7

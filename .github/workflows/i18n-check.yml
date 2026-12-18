@@ -1,0 +1,127 @@
+# Reusable check of next-intl JSON message catalogs: a key a locale lacks or
+# has extra, an empty message, a message next-intl cannot parse, or a
+# translation whose ICU arguments differ from the source locale's fails the
+# pull request, with an annotation on the catalog line. The header of
+# actions/i18n-check/action.yml says what each check is for.
+#
+# Built on actions/i18n-check. A job that already sets up the workspace for
+# something else (an Nx job, say) uses that action as a step instead and saves
+# a runner start and a checkout; this workflow is for running the check on its
+# own.
+#
+# Nothing is installed: the check runs on Node's standard library, so a job on
+# the smallest runner ends in seconds. Node is set up at a fixed major because
+# the optional plural check reads the CLDR rules built into Node.
+#
+# One catalog directory per call. A repository with several (the app's and
+# its emails') calls this once for each, in jobs of their own.
+#
+# NEW CHECKS ARRIVE AS INPUTS THAT ARE OFF BY DEFAULT, so a caller pinned to an
+# older commit is unaffected and a newer one opts in.
+#
+# The check is named "<caller's job name> / Translation catalogs".
+name: Translation catalog check (reusable)
+
+on:
+  workflow_call:
+    inputs:
+      messages-dir:
+        description: "The directory that holds the catalogs, relative to the repository root: one file per locale (<dir>/en.json) or a folder per locale (<dir>/en/common.json)."
+        required: true
+        type: string
+      source-locale:
+        description: "The locale every other catalog is checked against."
+        required: false
+        type: string
+        default: en
+      allow-missing:
+        description: "Locales that may lack keys, separated by spaces or lines, or '*' for all. Their missing keys are counted, not failed."
+        required: false
+        type: string
+        default: ''
+      ignore-keys:
+        description: "Key patterns left out of every check, separated by spaces or lines. '*' matches within one segment, '**' across segments."
+        required: false
+        type: string
+        default: ''
+      plural-categories:
+        description: "'off', 'known' (no plural branch for a category the language lacks) or 'complete' (also a branch for each category a whole number selects)."
+        required: false
+        type: string
+        default: 'off'
+      locale-tags:
+        description: "For plural-categories: locale=language pairs for a locale whose name is not its language's tag, such as cz=cs."
+        required: false
+        type: string
+        default: ''
+      source-dirs:
+        description: "For unknown-keys and unused-keys: the directories whose code reads the catalog, separated by spaces or lines."
+        required: false
+        type: string
+        default: ''
+      unknown-keys:
+        description: "'off', 'warn' or 'error': a literal key the code reads that the source catalog lacks."
+        required: false
+        type: string
+        default: 'off'
+      unused-keys:
+        description: "'off', 'warn' or 'error': a source key no code reads."
+        required: false
+        type: string
+        default: 'off'
+      dynamic-keys:
+        description: "For unused-keys: key patterns the code reads in ways the scan cannot see, never reported unused."
+        required: false
+        type: string
+        default: ''
+      node-version:
+        description: "The Node version the check runs on."
+        required: false
+        type: string
+        default: '24'
+      runner:
+        description: "Runner label."
+        required: false
+        type: string
+        default: ubuntu-slim
+      timeout-minutes:
+        description: "The job's time limit."
+        required: false
+        type: number
+        default: 5
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: Translation catalogs
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: ${{ inputs.timeout-minutes }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+
+      # No package cache: nothing is installed, so there is nothing to cache.
+      - name: Setup Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ inputs.node-version }}
+          package-manager-cache: false
+
+      - name: Check the translation catalogs
+        uses: monkilabs/.github/actions/i18n-check@fccccce9f4a4b52eed5d9d82894510bd6162cb68 # monkilabs/.github#11
+        with:
+          messages-dir: ${{ inputs.messages-dir }}
+          source-locale: ${{ inputs.source-locale }}
+          allow-missing: ${{ inputs.allow-missing }}
+          ignore-keys: ${{ inputs.ignore-keys }}
+          plural-categories: ${{ inputs.plural-categories }}
+          locale-tags: ${{ inputs.locale-tags }}
+          source-dirs: ${{ inputs.source-dirs }}
+          unknown-keys: ${{ inputs.unknown-keys }}
+          unused-keys: ${{ inputs.unused-keys }}
+          dynamic-keys: ${{ inputs.dynamic-keys }}
