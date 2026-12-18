@@ -24,6 +24,11 @@ afterEach(cleanUp);
 const all = (n) => ({ lines: n, statements: n, branches: n, functions: n });
 const UNKNOWN = { lines: 'Unknown', statements: 'Unknown', branches: 'Unknown', functions: 'Unknown' };
 
+/** A summary metric as Istanbul writes it: the percentage floored to two decimals. */
+const counted = (covered, total) => ({ total, covered, skipped: 0, pct: Math.floor((1000 * 100 * covered) / total / 10) / 100 });
+/** The same counts for all four metrics. */
+const allCounted = (covered, total) => ({ lines: counted(covered, total), statements: counted(covered, total), branches: counted(covered, total), functions: counted(covered, total) });
+
 /**
  * A workspace: the baseline file, and each summary under coverage/<dir>, e.g.
  * 'packages/util'. `files` adds any other file by its path.
@@ -36,7 +41,8 @@ function workspace(baseline, summaries = {}, files = {}) {
   for (const [dir, pcts] of Object.entries(summaries)) {
     const at = path.join(root, 'coverage', dir);
     mkdirSync(at, { recursive: true });
-    const total = Object.fromEntries(Object.entries(pcts).map(([metric, pct]) => [metric, { pct }]));
+    // A metric is a percentage, or a whole summary entry such as counted() makes.
+    const total = Object.fromEntries(Object.entries(pcts).map(([metric, pct]) => [metric, typeof pct === 'object' ? pct : { pct }]));
     writeFileSync(path.join(at, 'coverage-summary.json'), JSON.stringify({ total }));
   }
   for (const [file, content] of Object.entries(files)) {
@@ -66,7 +72,7 @@ describe('coverage-ratchet: the ratchet', () => {
     const r = await ratchet(root, { MODE: 'ratchet' });
     assert.equal(r.code, 0, r.out);
     assert.equal(baselineOf(root).util.lines, 85.46);
-    assert.match(r.out, /Raised coverage-baseline\.json/);
+    assert.match(r.out, /Wrote the new numbers, and the uncovered counts of every project measured, to coverage-baseline\.json/);
     assert.match(r.output, /^changed=true$/m);
   });
 
@@ -511,6 +517,273 @@ const GIT_ENV = {
 function git(cwd, ...args) {
   return execFileSync('git', args, { cwd, encoding: 'utf8', env: { ...GIT_ENV, HOME: cwd } }).trim();
 }
+
+// A percentage falls when well-tested code is deleted or moved, though no line
+// lost its test. An entry's `uncovered` counts tell the two apart.
+describe('coverage-ratchet: removed covered code', () => {
+  const withCounts = (pct, count) => ({ ...all(pct), uncovered: all(count) });
+
+  it('forgives a drop when a fully covered file is deleted, with a notice, and ratchet writes the lower numbers', async () => {
+    // 900 of 1,000 covered; a fully covered 200-item file goes: 700 of 800.
+    const summaries = { 'packages/util': allCounted(700, 800) };
+    const summary = path.join(scratchDir('ratchet-summary-'), 'summary.md');
+    const check = await ratchet(workspace({ util: withCounts(90, 100) }, summaries), { GITHUB_STEP_SUMMARY: summary });
+    assert.equal(check.code, 0, check.out);
+    assert.match(check.out, /::notice::util: lines fell from 90 to 87\.5, but no line lost its test \(uncovered 100 → 100\): covered code was removed or moved\./);
+    assert.match(check.out, /::notice::util: branches fell from 90 to 87\.5, but no branch lost its test/);
+    assert.equal(check.out.match(/::notice::/g).length, 4);
+    assert.match(readFileSync(summary, 'utf8'), /\| util \| 90 -> 87\.5 ↓ forgiven \|/);
+
+    const root = workspace({ util: withCounts(90, 100) }, summaries);
+    const r = await ratchet(root, { MODE: 'ratchet' });
+    assert.equal(r.code, 0, r.out);
+    assert.deepEqual(baselineOf(root), { util: withCounts(87.5, 100) });
+    assert.match(r.output, /^changed=true$/m);
+  });
+
+  it('forgives a drop when covered and uncovered code both go', async () => {
+    const root = workspace({ util: withCounts(90, 100) }, { 'packages/util': allCounted(650, 740) });
+    const r = await ratchet(root, { MODE: 'ratchet' });
+    assert.equal(r.code, 0, r.out);
+    assert.deepEqual(baselineOf(root).util.uncovered, all(90));
+  });
+
+  it('fails a drop where tests were deleted, because the uncovered count rose', async () => {
+    const root = workspace({ util: withCounts(90, 100) }, { 'packages/util': allCounted(800, 1000) });
+    const before = rawBaseline(root);
+    const r = await ratchet(root, { MODE: 'ratchet' });
+    assert.equal(r.code, 1);
+    assert.match(r.errors.join('\n'), /util: lines fell from 90 to 80 \(uncovered 100 → 200\)/);
+    assert.equal(rawBaseline(root), before);
+  });
+
+  // The edge of the rule: as many uncovered as stored is forgiven, one more is not.
+  it('fails a removal that also lost a single test', async () => {
+    const r = await ratchet(workspace({ util: withCounts(90, 100) }, { 'packages/util': allCounted(699, 800) }));
+    assert.equal(r.code, 1);
+    assert.match(r.errors.join('\n'), /util: lines fell from 90 to 87\.37 \(uncovered 100 → 101\)/);
+    assert.doesNotMatch(r.out, /::notice::/);
+  });
+
+  it('keeps the plain rule for an entry without counts', async () => {
+    const r = await ratchet(workspace({ util: all(90) }, { 'packages/util': allCounted(700, 800) }));
+    assert.equal(r.code, 1);
+    assert.equal(r.errors.length, 4);
+    assert.equal(r.errors[0], 'util: lines fell from 90 to 87.5');
+    assert.doesNotMatch(r.out, /::notice::/);
+  });
+
+  it('forgives only the metrics whose counts the entry holds', async () => {
+    const root = workspace({ util: { ...all(90), uncovered: { lines: 100 } } }, { 'packages/util': allCounted(700, 800) });
+    const r = await ratchet(root);
+    assert.equal(r.code, 1);
+    assert.deepEqual(r.errors.map((e) => e.split(' fell')[0]), ['util: statements', 'util: branches', 'util: functions']);
+    assert.match(r.out, /::notice::util: lines fell/);
+  });
+
+  it('forgives nothing when the summary has no counts', async () => {
+    const r = await ratchet(workspace({ util: withCounts(90, 100) }, { 'packages/util': all(87.5) }));
+    assert.equal(r.code, 1);
+    assert.equal(r.errors[0], 'util: lines fell from 90 to 87.5');
+  });
+
+  it('still holds a forgiven metric to the policy target', async () => {
+    const root = workspace({ util: withCounts(96, 40) }, { 'packages/util': allCounted(860, 900) }, { 'coverage-policy.json': { target: 96 } });
+    const r = await ratchet(root, { POLICY: 'coverage-policy.json' });
+    assert.equal(r.code, 1);
+    assert.match(r.out, /::notice::util: lines fell from 96 to 95\.55/);
+    assert.match(r.errors.join('\n'), /util: lines is 95\.55, below the 96% target/);
+  });
+
+  describe('at the tolerance', () => {
+    it('treats a dip of exactly the tolerance as noise: no notice, and nothing written, though counts rose', async () => {
+      const root = workspace({ util: withCounts(80, 200) }, { 'packages/util': allCounted(797, 1000) });
+      const before = rawBaseline(root);
+      const r = await ratchet(root, { MODE: 'ratchet' });
+      assert.equal(r.code, 0, r.out);
+      assert.doesNotMatch(r.out, /::notice::/);
+      assert.equal(rawBaseline(root), before);
+    });
+
+    it('fails a drop just past it when the uncovered count rose', async () => {
+      const r = await ratchet(workspace({ util: withCounts(80, 2000) }, { 'packages/util': allCounted(7969, 10000) }));
+      assert.equal(r.code, 1);
+      assert.match(r.errors.join('\n'), /util: lines fell from 80 to 79\.69 \(uncovered 2000 → 2031\)/);
+    });
+
+    it('forgives a drop just past it when the uncovered count did not rise', async () => {
+      const r = await ratchet(workspace({ util: withCounts(80, 2000) }, { 'packages/util': allCounted(7847, 9847) }));
+      assert.equal(r.code, 0, r.out);
+      assert.match(r.out, /::notice::util: lines fell from 80 to 79\.68, but no line lost its test \(uncovered 2000 → 2000\)/);
+    });
+  });
+
+  describe('writing the counts', () => {
+    it('writes the counts of a legacy file once, then nothing while nothing changes', async () => {
+      const root = workspace({ util: all(90), web: all(0) }, { 'packages/util': allCounted(900, 1000) });
+      const first = await ratchet(root, { MODE: 'ratchet' });
+      assert.equal(first.code, 0, first.out);
+      assert.match(first.out, /Wrote the uncovered counts of every project measured to coverage-baseline\.json; no percentage changed\./);
+      assert.match(first.output, /^changed=true$/m);
+      // web, never tested and not measured, is left as it was.
+      assert.deepEqual(baselineOf(root), { util: withCounts(90, 100), web: all(0) });
+
+      const written = rawBaseline(root);
+      const second = await ratchet(root, { MODE: 'ratchet' });
+      assert.equal(second.code, 0, second.out);
+      assert.match(second.out, /No baseline changes\./);
+      assert.match(second.output, /^changed=false$/m);
+      assert.equal(rawBaseline(root), written);
+    });
+
+    it('does not rewrite the file for counts that drifted while no percentage changed', async () => {
+      const root = workspace({ util: withCounts(90, 100) }, { 'packages/util': allCounted(1800, 2000) });
+      const before = rawBaseline(root);
+      assert.equal((await ratchet(root, { MODE: 'ratchet' })).code, 0);
+      assert.equal(rawBaseline(root), before);
+    });
+
+    it('refreshes the counts of every project measured whenever it writes', async () => {
+      const root = workspace(
+        { util: withCounts(90, 100), web: withCounts(50, 50), ui: withCounts(70, 3) },
+        { 'packages/util': allCounted(1800, 2000), 'apps/web': allCounted(60, 100) },
+      );
+      assert.equal((await ratchet(root, { MODE: 'ratchet', PROJECTS: 'util web' })).code, 0);
+      assert.deepEqual(baselineOf(root), { util: withCounts(90, 200), web: withCounts(60, 40), ui: withCounts(70, 3) });
+    });
+
+    it('writes no counts from a summary that has none, and so asks for no write', async () => {
+      const root = workspace({ util: all(90) }, { 'packages/util': all(90) });
+      const before = rawBaseline(root);
+      assert.equal((await ratchet(root, { MODE: 'ratchet' })).code, 0);
+      assert.equal(rawBaseline(root), before);
+    });
+
+    it('gives a new project its counts with its first entry', async () => {
+      const root = workspace({}, { 'packages/newlib': allCounted(30, 40) });
+      assert.equal((await ratchet(root, { MODE: 'ratchet' })).code, 0);
+      assert.deepEqual(baselineOf(root), { newlib: withCounts(75, 10) });
+    });
+  });
+
+  describe('with a floor', () => {
+    const withFloor = (baseline, summaries, floor) => workspace(baseline, summaries, { 'floor.json': floor });
+    const FLOOR = { FLOOR: 'floor.json' };
+    const BELOW = 'util: the baseline file is below the floor (lines 85 < 90, statements 85 < 90, branches 85 < 90, functions 85 < 90)';
+
+    it("uses the floor's counts where the floor raised the number", async () => {
+      // The branch lowered its own copy; only that is the failure, the drop is forgiven by the floor's count.
+      const forgiven = await ratchet(withFloor({ util: withCounts(85, 50) }, { 'packages/util': allCounted(700, 800) }, { util: withCounts(90, 100) }), FLOOR);
+      assert.deepEqual(forgiven.errors, [BELOW]);
+      assert.match(forgiven.out, /::notice::util: lines fell from 90 to 87\.5, but no line lost its test \(uncovered 100 → 100\)/);
+
+      const strict = await ratchet(withFloor({ util: withCounts(85, 500) }, { 'packages/util': allCounted(700, 800) }, { util: withCounts(90, 80) }), FLOOR);
+      assert.equal(strict.errors[0], BELOW);
+      assert.equal(strict.errors[1], 'util: lines fell from 90 to 87.5 (uncovered 80 → 100)');
+    });
+
+    it("uses the floor's counts for a project only the floor lists", async () => {
+      const r = await ratchet(withFloor({}, { 'packages/util': allCounted(700, 800) }, { util: withCounts(90, 100) }), FLOOR);
+      assert.deepEqual(r.errors, ['util: the baseline file has no entry for it, and the floor has']);
+      assert.match(r.out, /::notice::util: lines fell from 90 to 87\.5/);
+    });
+
+    it('forgives a removal on a branch whose counts match the floor', async () => {
+      const r = await ratchet(withFloor({ util: withCounts(90, 100) }, { 'packages/util': allCounted(700, 800) }, { util: withCounts(90, 100) }), FLOOR);
+      assert.equal(r.code, 0, r.out);
+      assert.equal(r.out.match(/::notice::/g).length, 4);
+    });
+
+    // A count is as editable as a percentage, and the whole-file check compares only percentages.
+    it('never uses a count of the branch above the floor’s', async () => {
+      const r = await ratchet(withFloor({ util: withCounts(90, 500) }, { 'packages/util': allCounted(600, 800) }, { util: withCounts(90, 100) }), FLOOR);
+      assert.equal(r.code, 1);
+      assert.equal(r.errors[0], 'util: lines fell from 90 to 75 (uncovered 100 → 200)');
+    });
+
+    it('forgives nothing with a count the floor lacks', async () => {
+      const r = await ratchet(withFloor({ util: withCounts(90, 100) }, { 'packages/util': allCounted(700, 800) }, { util: all(90) }), FLOOR);
+      assert.equal(r.code, 1);
+      assert.equal(r.errors[0], 'util: lines fell from 90 to 87.5');
+    });
+
+    it('takes a count of the branch below the floor’s, the stricter one', async () => {
+      const r = await ratchet(withFloor({ util: withCounts(90, 99) }, { 'packages/util': allCounted(700, 800) }, { util: withCounts(90, 100) }), FLOOR);
+      assert.equal(r.code, 1);
+      assert.equal(r.errors[0], 'util: lines fell from 90 to 87.5 (uncovered 99 → 100)');
+    });
+  });
+
+  // A real refactor: a tooling project deleted a fully tested script it no longer needed.
+  describe("a real refactor's numbers", () => {
+    const before = {
+      ...{ lines: 58.94, statements: 59.63, branches: 63.94, functions: 64.44 },
+      uncovered: { lines: 1609, statements: 1839, branches: 922, functions: 251 },
+    };
+    const after = { lines: counted(2179, 3779), statements: counted(2569, 4395), branches: counted(1541, 2457), functions: counted(438, 689) };
+
+    it('match what Istanbul reports for those counts', () => {
+      assert.deepEqual([counted(2310, 3919).pct, counted(2717, 4556).pct, counted(1635, 2557).pct, counted(455, 706).pct], [58.94, 59.63, 63.94, 64.44]);
+      assert.deepEqual([after.lines.pct, after.statements.pct, after.branches.pct, after.functions.pct], [57.66, 58.45, 62.71, 63.57]);
+    });
+
+    it('failed every metric without counts', async () => {
+      const { uncovered, ...legacy } = before;
+      const r = await ratchet(workspace({ scripts: legacy }, { scripts: after }));
+      assert.equal(r.code, 1);
+      assert.deepEqual(r.errors, [
+        'scripts: lines fell from 58.94 to 57.66',
+        'scripts: statements fell from 59.63 to 58.45',
+        'scripts: branches fell from 63.94 to 62.71',
+        'scripts: functions fell from 64.44 to 63.57',
+      ]);
+    });
+
+    it('passes with counts, and ratchet records what is there', async () => {
+      const check = await ratchet(workspace({ scripts: before }, { scripts: after }));
+      assert.equal(check.code, 0, check.out);
+      assert.match(check.out, /scripts: lines fell from 58\.94 to 57\.66, but no line lost its test \(uncovered 1609 → 1600\)/);
+      assert.match(check.out, /scripts: functions fell from 64\.44 to 63\.57, but no function lost its test \(uncovered 251 → 251\)/);
+
+      const root = workspace({ scripts: before }, { scripts: after });
+      assert.equal((await ratchet(root, { MODE: 'ratchet' })).code, 0);
+      assert.deepEqual(baselineOf(root), {
+        scripts: {
+          ...{ lines: 57.66, statements: 58.45, branches: 62.71, functions: 63.57 },
+          uncovered: { lines: 1600, statements: 1826, branches: 916, functions: 251 },
+        },
+      });
+    });
+  });
+
+  for (const [why, uncovered, message] of [
+    ['not a map', [1], /util\.uncovered must map metrics to counts/],
+    ['a negative count', { lines: -1 }, /util\.uncovered\.lines must be a whole number, 0 or more/],
+    ['a fraction', { lines: 1.5 }, /util\.uncovered\.lines must be a whole number/],
+    ['a count as text', { lines: '3' }, /util\.uncovered\.lines must be a whole number/],
+    ['an unknown metric', { lnes: 3 }, /util\.uncovered names "lnes", which is not one of/],
+  ]) {
+    it(`refuses an entry whose uncovered is ${why}`, async () => {
+      const r = await ratchet(workspace({ util: { ...all(90), uncovered } }, { 'packages/util': all(90) }));
+      assert.equal(r.code, 1);
+      assert.match(r.errors.join('\n'), message);
+    });
+  }
+
+  it('refuses a floor whose uncovered is not counts', async () => {
+    const root = workspace({ util: all(90) }, { 'packages/util': all(90) }, { 'floor.json': { util: { ...all(90), uncovered: { lines: -2 } } } });
+    assert.match((await ratchet(root, { FLOOR: 'floor.json' })).errors.join('\n'), /The floor floor\.json: util\.uncovered\.lines must be a whole number/);
+  });
+
+  it('forgives as a process, through the action step', () => {
+    const r = runStep(findStep(action, 'Compare coverage with the baseline'), {
+      cwd: workspace({ util: withCounts(90, 100) }, { 'packages/util': allCounted(700, 800) }),
+      env: { GITHUB_ACTION_PATH: ACTION_PATH, MODE: 'check', PROJECTS: 'all', TOLERANCE: '0.3' },
+    });
+    assert.equal(r.code, 0, r.out);
+    assert.match(r.out, /^::notice::util: lines fell from 90 to 87\.5, but no line lost its test \(uncovered 100 → 100\)/m);
+  });
+});
 
 describe('coverage-ratchet: the floor from the default branch', () => {
   const FORK = 'f'.repeat(40);

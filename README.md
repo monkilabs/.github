@@ -828,8 +828,9 @@ only go up. The action has two modes:
   every project and metric that fell below the baseline, and writes nothing.
   An improvement never fails.
 - `ratchet`, on the default branch after each merge, makes the same checks,
-  then rewrites the baseline upward to what was measured, never lower. With
-  `push: true` it commits the file and pushes it to the default branch.
+  then rewrites the baseline upward to what was measured. It never lowers a
+  number, except where covered code was removed (below). With `push: true`
+  it commits the file and pushes it to the default branch.
 
 The reusable workflow is that post-merge job: checkout, setup-nx, your
 coverage command, the action in ratchet mode with `push`, then the Nx cache
@@ -841,8 +842,21 @@ say why each rule is there.
 What it reads:
 
 - **The baseline**, JSON mapping each project to its `lines`, `statements`,
-  `branches` and `functions` percentages. It must exist: commit it holding
-  `{}` to start, and the first ratchet fills it. Nothing else may write it.
+  `branches` and `functions` percentages, and optionally `uncovered`: the
+  count of uncovered items per metric (`total - covered` in the summary),
+  whole numbers. The ratchet writes the counts; an entry without them is
+  still valid. It must exist: commit it holding `{}` to start, and the first
+  ratchet fills it. Nothing else may write it.
+
+```json
+{
+  "web": {
+    "lines": 90.12, "statements": 89.5, "branches": 81.07, "functions": 88.4,
+    "uncovered": { "lines": 312, "statements": 355, "branches": 190, "functions": 41 }
+  }
+}
+```
+
 - **The coverage summaries**: each project's Istanbul json-summary
   (`coverage-summary.json`, from Jest's or Vitest's `json-summary` reporter)
   in a directory named for the project, at any depth under `coverage-dir`.
@@ -875,6 +889,36 @@ The rules, in both modes:
   that never had coverage (all zeros) is exempt.
 - A project the baseline has not seen gets its entry from its first summary.
 
+**Removed covered code.** Deleting well-tested code, or moving it to another
+project, lowers a percentage though no line lost its test: the uncovered
+count does not rise. So a drop past the tolerance is forgiven, with a
+notice, when the entry that supplied the compared number holds that
+metric's `uncovered` count and the run's count is no higher. Ratchet mode
+then writes the lower percentage, so the baseline tracks what is there.
+Deleting tests raises the uncovered count, so that still fails. An entry
+without counts keeps the plain rule, a forgiven metric is still held to the
+policy's target, and a baseline file below the floor still fails.
+
+With a floor, the count comes from the floor: where the floor raised the
+number, the floor's count; otherwise the lower of the two, and none at all
+when the floor lists the project without that count. A pull request can edit
+its counts as easily as its percentages, and the floor's whole-file check
+compares only the percentages.
+
+**When the counts are written.** Ratchet mode writes the file when a
+percentage changed, or when a measured project's entry lacks a count the run
+measured. Whenever it writes, it records the current counts of every project
+it measured. A count that drifted while no percentage changed does not, on
+its own, rewrite the file: that would be a commit on nearly every merge. So
+a count can lag. One that lags low forgives less than it could, until the
+next write; one that lags high forgives that many more uncovered items.
+
+The first ratchet run on a baseline without counts adds them for every
+project it measured, in one commit, along with any number that rose. Until
+that commit is on the default branch, the floor holds no counts, so a pull
+request that removes covered code fails as it did before: adopt the action,
+let one post-merge run record the counts, then remove the code.
+
 **The floor.** In a pull request the baseline file is the pull request's own
 copy, so it could lower a number, or delete a project's entry, and pass.
 `floor-from-default-branch: true` reads the default branch's copy as of the
@@ -899,7 +943,7 @@ Inputs:
 | `floor` | empty | Check mode. A baseline file the change cannot edit. |
 | `floor-from-default-branch` | `false` | Check mode. `true` reads the floor from the default branch, as above. Not with `floor`. |
 | `tolerance` | `0.3` | Points a metric may read below the baseline or the target before it fails. V8's branch counts differ slightly between platforms. |
-| `push` | `false` | Ratchet mode. `true` commits a raised baseline and pushes it to the default branch. |
+| `push` | `false` | Ratchet mode. `true` commits a rewritten baseline and pushes it to the default branch. |
 | `commit-message` | `chore: ratchet coverage baseline` | That commit's message. |
 | `default-branch` | from the event | Empty, as on a schedule, asks GitHub. |
 | `github-token` | the job's token | Read only with `floor-from-default-branch`. |

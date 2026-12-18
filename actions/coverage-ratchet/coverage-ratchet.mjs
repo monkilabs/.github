@@ -6,7 +6,8 @@
 //            naming every project and metric that fell more than the tolerance
 //            below it. It writes nothing, and an improvement never fails.
 //   ratchet  makes the same checks, then rewrites the baseline upward to what
-//            was measured, never lower. When a check fails it writes nothing.
+//            was measured, never lower, but for a drop forgiven as below. When
+//            a check fails it writes nothing.
 //
 // THE TOLERANCE. V8 counts branches slightly differently from one platform to
 // another (same source, different bytecode), so a run on one machine can read
@@ -20,6 +21,31 @@
 // holds no numbers ("Unknown"). A project whose baseline records coverage must
 // keep producing numbers; a missing summary or one without numbers fails it. A
 // project that never had coverage (all zeros) is exempt.
+//
+// REMOVED COVERED CODE. A percentage falls when well-tested code is deleted or
+// moved to another project, though no line lost its test: the covered count
+// and the total fall together, the uncovered count does not rise. A baseline
+// entry may therefore carry `uncovered`, each metric's `total - covered` when
+// it was written. A drop past the tolerance is forgiven, with a notice, when
+// the entry that supplied the compared number holds that metric's count and
+// the run's uncovered count is no higher; ratchet then writes the lower
+// percentage, so the baseline tracks what is there. An entry without counts
+// keeps the plain rule. Deleting tests raises the uncovered count, so it still
+// fails, and so does a metric under the policy's target.
+//
+// With a floor, a count comes from the floor: where the floor holds the
+// project, a count it lacks forgives nothing, and the pull request's own count
+// is used only up to the floor's. The pull request's copy of the counts is as
+// editable as its percentages, and the whole-file floor check compares only
+// the percentages.
+//
+// Counts are refreshed, for every project measured, only when ratchet writes
+// the file: when a percentage changed, or a measured project's entry lacks a
+// count (which migrates an entry without counts, once). Rewriting the file
+// whenever a count drifted would make a commit of nearly every merge. So a
+// count can lag what is there: one that lags low forgives less than it could,
+// until the next write; one that lags high forgives that many more uncovered
+// items.
 //
 // THE FLOOR. In a pull request the baseline file is the pull request's own
 // copy, so it could lower a number, or delete a project's entry, and pass. The
@@ -110,7 +136,11 @@ function readJson(file, what, name = file) {
   }
 }
 
-/** A baseline maps each project to its four metrics, each a finite number. */
+/**
+ * A baseline maps each project to its four metrics, each a finite number, and
+ * optionally `uncovered`: some of those metrics mapped to a count of uncovered
+ * items, a whole number. Other keys are dropped.
+ */
 export function parseBaseline(raw, where) {
   if (!isObject(raw)) throw new InputError(`${where} must map each project to its four metrics`);
   const baseline = {};
@@ -124,6 +154,20 @@ export function parseBaseline(raw, where) {
       }
       baseline[project][metric] = value;
     }
+    const uncovered = isObject(metrics) ? metrics.uncovered : undefined;
+    if (uncovered === undefined) continue;
+    if (!isObject(uncovered)) throw new InputError(`${where}: ${project}.uncovered must map metrics to counts`);
+    baseline[project].uncovered = {};
+    for (const [metric, count] of Object.entries(uncovered)) {
+      if (!METRICS.includes(metric)) {
+        throw new InputError(`${where}: ${project}.uncovered names "${metric}", which is not one of ${METRICS.join(', ')}`);
+      }
+      if (!Number.isInteger(count) || count < 0) {
+        throw new InputError(`${where}: ${project}.uncovered.${metric} must be a whole number, 0 or more`);
+      }
+    }
+    // In the metrics' order, whatever the file's, so a rewrite is stable.
+    for (const metric of METRICS) if (Object.hasOwn(uncovered, metric)) baseline[project].uncovered[metric] = uncovered[metric];
   }
   return baseline;
 }
@@ -194,13 +238,25 @@ function readPct(summary, metric) {
   return value !== null && Number.isFinite(value) ? round2(value) : null;
 }
 
+/** A metric's uncovered count from a summary, `total - covered`; null when the summary does not say. */
+function readUncovered(summary, metric) {
+  const total = summary?.total?.[metric]?.total;
+  const covered = summary?.total?.[metric]?.covered;
+  if (!Number.isInteger(total) || !Number.isInteger(covered) || covered < 0 || covered > total) return null;
+  return total - covered;
+}
+
+const UNIT = { lines: 'line', statements: 'statement', branches: 'branch', functions: 'function' };
+
 /**
  * Compares the summaries with the baseline. `projects` is 'all' (every project
  * the baseline and the floor list was measured) or the names this run
  * measured, which may be none. A project with a summary is always checked.
  * Pure: it reads and writes no file. Returns the failures, notices, a report
- * row per project, and the raised baseline in `next`, `changed` when it
- * differs from `baseline`.
+ * row per project, and the baseline to write in `next`: `changed` when a
+ * percentage or a project differs from `baseline`, `countsMissing` when a
+ * measured project's entry lacks a count the run measured. `next` carries the
+ * run's counts for every project measured.
  */
 export function evaluate({ baseline, floor = null, policy = null, summaries, projects = 'all', tolerance = 0.3 }) {
   const effective = structuredClone(baseline);
@@ -209,23 +265,40 @@ export function evaluate({ baseline, floor = null, policy = null, summaries, pro
   const notices = [];
   const report = [];
   let changed = false;
+  let countsMissing = false;
+
+  // The stored uncovered count that may forgive each metric's drop, from the
+  // entry that supplied the compared number; see the header.
+  const counts = {};
+  for (const [project, entry] of Object.entries(baseline)) counts[project] = { ...entry.uncovered };
 
   let floorFailed = false;
   if (floor !== null) {
-    for (const [project, floorMetrics] of Object.entries(floor)) {
+    for (const [project, floorEntry] of Object.entries(floor)) {
+      const floorCounts = floorEntry.uncovered ?? {};
       const own = Object.hasOwn(effective, project) ? effective[project] : undefined;
       if (own === undefined) {
-        effective[project] = { ...floorMetrics };
+        effective[project] = structuredClone(floorEntry);
+        counts[project] = { ...floorCounts };
         failures.push(`${project}: the baseline file has no entry for it, and the floor has`);
         floorFailed = true;
         continue;
       }
-      const lower = METRICS.filter((metric) => own[metric] < floorMetrics[metric]);
+      for (const metric of METRICS) {
+        const ownCount = counts[project][metric];
+        const floorCount = floorCounts[metric];
+        let count;
+        if (own[metric] < floorEntry[metric]) count = floorCount;
+        else if (ownCount !== undefined && floorCount !== undefined) count = Math.min(ownCount, floorCount);
+        if (count === undefined) delete counts[project][metric];
+        else counts[project][metric] = count;
+      }
+      const lower = METRICS.filter((metric) => own[metric] < floorEntry[metric]);
       if (lower.length === 0) continue;
-      const detail = lower.map((metric) => `${metric} ${own[metric]} < ${floorMetrics[metric]}`).join(', ');
+      const detail = lower.map((metric) => `${metric} ${own[metric]} < ${floorEntry[metric]}`).join(', ');
       failures.push(`${project}: the baseline file is below the floor (${detail})`);
       floorFailed = true;
-      for (const metric of lower) own[metric] = floorMetrics[metric];
+      for (const metric of lower) own[metric] = floorEntry[metric];
     }
   }
 
@@ -233,7 +306,10 @@ export function evaluate({ baseline, floor = null, policy = null, summaries, pro
   const known = Object.keys(effective);
   const extra = [...new Set([...guarded, ...summaries.keys()])].filter((project) => !known.includes(project)).sort();
   const checked = [...known.filter((project) => guarded.includes(project) || summaries.has(project)), ...extra];
-  for (const project of extra) effective[project] = zeros();
+  for (const project of extra) {
+    effective[project] = zeros();
+    counts[project] = {};
+  }
 
   if (policy !== null) {
     for (const project of Object.keys(policy.exemptions)) {
@@ -269,6 +345,7 @@ export function evaluate({ baseline, floor = null, policy = null, summaries, pro
     }
 
     let numeric = 0;
+    const measuredCounts = {};
     for (const metric of METRICS) {
       const actual = readPct(summary, metric);
       if (actual === null) {
@@ -276,10 +353,24 @@ export function evaluate({ baseline, floor = null, policy = null, summaries, pro
         continue;
       }
       numeric += 1;
+      const uncovered = readUncovered(summary, metric);
+      if (uncovered !== null) measuredCounts[metric] = uncovered;
       const was = base[metric];
+      const stored = counts[project][metric];
       if (actual < was - tolerance) {
-        row.cells[metric] = `${was} -> ${actual} ↓`;
-        failures.push(`${project}: ${metric} fell from ${was} to ${actual}`);
+        if (stored !== undefined && uncovered !== null && uncovered <= stored) {
+          row.cells[metric] = `${was} -> ${actual} ↓ forgiven`;
+          notices.push(
+            `${project}: ${metric} fell from ${was} to ${actual}, but no ${UNIT[metric]} lost its test` +
+              ` (uncovered ${stored} → ${uncovered}): covered code was removed or moved.`,
+          );
+          next[project][metric] = actual;
+          changed = true;
+        } else {
+          row.cells[metric] = `${was} -> ${actual} ↓`;
+          const why = stored === undefined || uncovered === null ? '' : ` (uncovered ${stored} → ${uncovered})`;
+          failures.push(`${project}: ${metric} fell from ${was} to ${actual}${why}`);
+        }
       } else if (actual > was) {
         row.cells[metric] = `${was} -> ${actual} ↑`;
         if (actual > next[project][metric]) {
@@ -303,6 +394,12 @@ export function evaluate({ baseline, floor = null, policy = null, summaries, pro
       }
     }
 
+    // The run's counts replace the entry's, in case the file is written.
+    const had = next[project].uncovered ?? {};
+    if (Object.keys(measuredCounts).some((metric) => !Object.hasOwn(had, metric))) countsMissing = true;
+    delete next[project].uncovered;
+    if (Object.keys(measuredCounts).length > 0) next[project].uncovered = measuredCounts;
+
     if (numeric === 0) {
       if (wasTested) {
         row.note = 'no numbers ↓';
@@ -313,7 +410,7 @@ export function evaluate({ baseline, floor = null, policy = null, summaries, pro
     }
   }
 
-  return { failures, notices, report, next, changed, floorFailed };
+  return { failures, notices, report, next, changed, countsMissing, floorFailed };
 }
 
 /** Reads the options from the environment action.yml sets. */
@@ -507,7 +604,7 @@ export async function main({ env = process.env, cwd = process.cwd(), print = con
       tolerance: options.tolerance,
     });
     const passed = result.failures.length === 0;
-    const written = passed && options.mode === 'ratchet' && result.changed;
+    const written = passed && options.mode === 'ratchet' && (result.changed || result.countsMissing);
 
     print(passed ? 'Coverage check passed.' : 'Coverage check FAILED.');
     print('');
@@ -525,9 +622,13 @@ export async function main({ env = process.env, cwd = process.cwd(), print = con
 
     if (written) {
       writeJsonAtomic(at(options.baseline), result.next);
-      print(`Raised ${options.baseline}.`);
+      print(
+        result.changed
+          ? `Wrote the new numbers, and the uncovered counts of every project measured, to ${options.baseline}.`
+          : `Wrote the uncovered counts of every project measured to ${options.baseline}; no percentage changed.`,
+      );
     } else if (passed && result.changed) {
-      print(`Coverage rose. Check mode writes nothing: the ratchet on the default branch records it after the merge.`);
+      print('Coverage changed. Check mode writes nothing: the ratchet on the default branch records it after the merge.');
     } else if (passed) {
       print('No baseline changes.');
     }
