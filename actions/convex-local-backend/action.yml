@@ -1,0 +1,229 @@
+# Starts a throwaway Convex backend inside the job, pushes the checkout's
+# functions to it, and hands later steps its URL and admin key, so E2E specs
+# can sign in and write data without a deployment or a stored secret.
+#
+# WHY A LOCAL BACKEND. Specs that sign in, seed accounts or change data need a
+# backend they may write to. A shared staging deployment collects their data
+# and lets two runs collide; this one starts empty, lives on 127.0.0.1 only,
+# and is gone with the runner.
+#
+# WHAT IT DOES, step by step:
+#   - resolves the backend version: the `version` input, or the one the Convex
+#     CLI would download (version.convex.dev), tried `attempts` times;
+#   - restores that version's binary from the Actions cache, or downloads it
+#     from Convex's GitHub release (retrying a 5xx, a reset or a cut-off
+#     download) and saves it, once per version, runner OS and architecture;
+#   - makes a random instance secret and the admin key for it, both masked;
+#   - starts the backend on 127.0.0.1:<port>, HTTP actions on <port> + 1, and
+#     waits until it answers with its own instance name;
+#   - sets `env` (and Convex Auth's signing keys, with `convex-auth-keys`) on
+#     the backend, then runs `npx convex deploy` against it. The deploy's
+#     deployment is chosen by an env file only, so neither the job's
+#     environment nor a .env.local can redirect it.
+#
+# CALLER'S JOB: check out and install dependencies first (the push runs the
+# `convex` package from node_modules; actions/setup-nx does both). Seed data,
+# fakes of outside services and checks of your own are steps after this one;
+# with `export-env` (the default) their `npx convex run` and `npx convex env
+# set` reach this backend without further setup.
+#
+# CLEANUP. Nothing to do on GitHub-hosted runners: the backend is a child
+# process of the job, and the runner stops every process a job left when the
+# job ends. Its data and log are under $RUNNER_TEMP, which the runner empties.
+# To free the ports earlier (a second backend on the same port, or a
+# self-hosted runner that keeps processes), kill the `pid` output, and the
+# `function-logs-pid` output with function-logs. A failed run of this action
+# stops what it started itself.
+name: Throwaway Convex backend
+description: 'Start a local Convex backend in the job (binary cached per version), push the functions to it, and expose its URL and admin key to later steps. No deployment, no stored secret.'
+
+inputs:
+  version:
+    description: The backend version, such as `precompiled-2026-12-17-eff3605`. Empty takes the latest, as the Convex CLI does.
+    required: false
+    default: ''
+  port:
+    description: The backend's port on 127.0.0.1. HTTP actions take the next one.
+    required: false
+    default: '3210'
+  instance-name:
+    description: The backend's instance name, the part of the admin key before the `|`.
+    required: false
+    default: e2e
+  env:
+    description: >
+      Environment variables to set on the backend before the push, one
+      NAME=value per line, such as SITE_URL=http://localhost:3000. Not for
+      secrets: the value is part of the caller's workflow file. Set a secret in
+      a step after this one, with `npx convex env set`.
+    required: false
+    default: ''
+  convex-auth-keys:
+    description: "'true' sets JWT_PRIVATE_KEY and JWKS, a key pair made for this run, as Convex Auth reads them."
+    required: false
+    default: 'false'
+  push:
+    description: "'false' starts the backend without pushing the functions, for a caller that pushes itself."
+    required: false
+    default: 'true'
+  typecheck:
+    description: The push's `--typecheck`, `enable`, `try` or `disable`. Your test job typechecks; this one only needs the functions.
+    required: false
+    default: disable
+  push-timeout-seconds:
+    description: How long the push may run before it is stopped.
+    required: false
+    default: '300'
+  ready-timeout-seconds:
+    description: How long the backend may take to answer after it starts.
+    required: false
+    default: '120'
+  attempts:
+    description: How many times the version lookup and the download are tried.
+    required: false
+    default: '3'
+  retry-seconds:
+    description: The pause before a retry, times the attempt number.
+    required: false
+    default: '20'
+  cache:
+    description: "'true' keeps the binary in the Actions cache, one entry per version, runner OS and architecture."
+    required: false
+    default: 'true'
+  export-env:
+    description: >
+      'true' writes CONVEX_SELF_HOSTED_URL and CONVEX_SELF_HOSTED_ADMIN_KEY to
+      the job's environment, so every later `npx convex` command reaches this
+      backend. It refuses to when a deploy key or CONVEX_DEPLOYMENT is set,
+      which would win over them.
+    required: false
+    default: 'true'
+  url-env:
+    description: Variables to set to the backend's URL for later steps, such as `NEXT_PUBLIC_CONVEX_URL VITE_CONVEX_URL`.
+    required: false
+    default: ''
+  site-url-env:
+    description: Variables to set to the backend's HTTP actions URL for later steps.
+    required: false
+    default: ''
+  function-logs:
+    description: "'true' streams the functions' logs to the `function-log-file` output, for a step that prints them after a failure."
+    required: false
+    default: 'false'
+
+outputs:
+  url:
+    description: The backend's URL, http://127.0.0.1:<port>.
+    value: ${{ steps.start.outputs.url }}
+  site-url:
+    description: The backend's HTTP actions URL, http://127.0.0.1:<port + 1>.
+    value: ${{ steps.start.outputs.site-url }}
+  admin-key:
+    description: The admin key, masked in the log.
+    value: ${{ steps.start.outputs.admin-key }}
+  env-file:
+    description: A file holding CONVEX_SELF_HOSTED_URL and CONVEX_SELF_HOSTED_ADMIN_KEY, for `npx convex <command> --env-file <file>`.
+    value: ${{ steps.start.outputs.env-file }}
+  version:
+    description: The backend version that runs.
+    value: ${{ steps.version.outputs.version }}
+  pid:
+    description: The backend's process id, to stop it before the job ends.
+    value: ${{ steps.start.outputs.pid }}
+  log-file:
+    description: The backend's own log.
+    value: ${{ steps.start.outputs.log-file }}
+  function-log-file:
+    description: With function-logs, the functions' log; empty otherwise.
+    value: ${{ steps.start.outputs.function-log-file }}
+  function-logs-pid:
+    description: With function-logs, the process id of the log stream, which does not end with the backend; empty otherwise.
+    value: ${{ steps.start.outputs.function-logs-pid }}
+
+runs:
+  using: composite
+  steps:
+    # Every input, before anything is downloaded or started. Each later step
+    # passes only the inputs its subcommand reads (backend.mjs, STEP_INPUTS).
+    - name: Check the inputs
+      shell: bash
+      env:
+        VERSION: ${{ inputs.version }}
+        PORT: ${{ inputs.port }}
+        INSTANCE_NAME: ${{ inputs.instance-name }}
+        BACKEND_ENV: ${{ inputs.env }}
+        AUTH_KEYS: ${{ inputs.convex-auth-keys }}
+        PUSH: ${{ inputs.push }}
+        TYPECHECK: ${{ inputs.typecheck }}
+        PUSH_TIMEOUT: ${{ inputs.push-timeout-seconds }}
+        READY_TIMEOUT: ${{ inputs.ready-timeout-seconds }}
+        ATTEMPTS: ${{ inputs.attempts }}
+        RETRY_SECONDS: ${{ inputs.retry-seconds }}
+        EXPORT_ENV: ${{ inputs.export-env }}
+        URL_ENV: ${{ inputs.url-env }}
+        SITE_URL_ENV: ${{ inputs.site-url-env }}
+        FUNCTION_LOGS: ${{ inputs.function-logs }}
+      run: node "$GITHUB_ACTION_PATH/backend.mjs" check
+
+    # The version names the cache entry, so it is known before the restore.
+    # The latest changes every week or two, and each version is one entry.
+    - name: Resolve the backend version
+      id: version
+      shell: bash
+      env:
+        VERSION: ${{ inputs.version }}
+        ATTEMPTS: ${{ inputs.attempts }}
+        RETRY_SECONDS: ${{ inputs.retry-seconds }}
+        VERSION_URL: https://version.convex.dev/v1/local_backend_version
+      run: node "$GITHUB_ACTION_PATH/backend.mjs" version
+
+    # The key ends in the architecture, not the version: the binary is native,
+    # and a key ending in digits reads as a run id to cache pruning that keeps
+    # only the newest run's entry.
+    - name: Restore the backend binary
+      id: restore
+      if: inputs.cache == 'true'
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ~/.cache/convex/binaries/${{ steps.version.outputs.version }}
+        key: convex-local-backend-${{ steps.version.outputs.version }}-${{ runner.os }}-${{ runner.arch }}
+
+    # The binary only. The Convex CLI's local deployment also downloads the
+    # dashboard, which nothing here uses.
+    - name: Download the backend binary
+      id: binary
+      shell: bash
+      env:
+        ATTEMPTS: ${{ inputs.attempts }}
+        RETRY_SECONDS: ${{ inputs.retry-seconds }}
+        RESOLVED_VERSION: ${{ steps.version.outputs.version }}
+        DOWNLOAD_BASE_URL: https://github.com/convex/convex-backend/releases/download
+      run: node "$GITHUB_ACTION_PATH/backend.mjs" binary
+
+    # Right after the download, not at the end of the job: a failed push or a
+    # failed test later should not throw the download away.
+    - name: Save the backend binary
+      if: inputs.cache == 'true' && steps.binary.outputs.downloaded == 'true'
+      uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ~/.cache/convex/binaries/${{ steps.version.outputs.version }}
+        key: convex-local-backend-${{ steps.version.outputs.version }}-${{ runner.os }}-${{ runner.arch }}
+
+    - name: Start the backend and push the functions
+      id: start
+      shell: bash
+      env:
+        PORT: ${{ inputs.port }}
+        INSTANCE_NAME: ${{ inputs.instance-name }}
+        BACKEND_ENV: ${{ inputs.env }}
+        AUTH_KEYS: ${{ inputs.convex-auth-keys }}
+        PUSH: ${{ inputs.push }}
+        TYPECHECK: ${{ inputs.typecheck }}
+        PUSH_TIMEOUT: ${{ inputs.push-timeout-seconds }}
+        READY_TIMEOUT: ${{ inputs.ready-timeout-seconds }}
+        EXPORT_ENV: ${{ inputs.export-env }}
+        URL_ENV: ${{ inputs.url-env }}
+        SITE_URL_ENV: ${{ inputs.site-url-env }}
+        FUNCTION_LOGS: ${{ inputs.function-logs }}
+        BINARY: ${{ steps.binary.outputs.path }}
+      run: node "$GITHUB_ACTION_PATH/backend.mjs" start
