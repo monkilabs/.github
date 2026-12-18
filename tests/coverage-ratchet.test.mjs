@@ -262,6 +262,23 @@ describe('coverage-ratchet: the projects input', () => {
     assert.deepEqual(missing.errors.map((e) => e.split(':')[0]), ['web']);
   });
 
+  it('reads a JSON array of names as the same list', async () => {
+    const root = workspace({ util: all(80), web: all(80) }, { 'packages/util': all(80) });
+    const missing = await ratchet(root, { PROJECTS: '["util", "web"]' });
+    assert.equal(missing.code, 1);
+    assert.deepEqual(missing.errors.map((e) => e.split(':')[0]), ['web']);
+    assert.equal((await ratchet(root, { PROJECTS: '["util"]' })).code, 0);
+  });
+
+  it('refuses a name with a bracket or quote, the pieces of a list split as text', async () => {
+    const root = workspace({ util: all(80), web: all(80) }, { 'packages/util': all(80) });
+    for (const projects of ['["util",\n"web"]x', '"util" "web"', "['util']"]) {
+      const r = await ratchet(root, { PROJECTS: projects });
+      assert.equal(r.code, 1, projects);
+      assert.match(r.errors.join('\n') + r.out, /bracket or a quote|not a JSON array|array of names/, projects);
+    }
+  });
+
   it('with none named, still checks every summary there is, delete-tests guard included', async () => {
     const root = workspace({ util: all(80), web: all(80) }, { 'packages/util': UNKNOWN });
     const r = await ratchet(root, { PROJECTS: '' });

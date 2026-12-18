@@ -895,7 +895,7 @@ Inputs:
 | `baseline` | `coverage-baseline.json` | The baseline file. |
 | `coverage-dir` | `coverage` | The directory the summaries are under. |
 | `policy` | empty | The policy file. Empty: no policy. |
-| `projects` | `all` | The projects this run measured, separated by spaces, commas or newlines; empty means none. Each one the baseline records coverage for must have a summary. `all`: every project in the baseline and the floor. A project with a summary is checked whether listed or not. |
+| `projects` | `all` | The projects this run measured, separated by spaces, commas or newlines, or as one JSON array; empty means none. Each one the baseline records coverage for must have a summary. `all`: every project in the baseline and the floor. A project with a summary is checked whether listed or not. |
 | `floor` | empty | Check mode. A baseline file the change cannot edit. |
 | `floor-from-default-branch` | `false` | Check mode. `true` reads the floor from the default branch, as above. Not with `floor`. |
 | `tolerance` | `0.3` | Points a metric may read below the baseline or the target before it fails. V8's branch counts differ slightly between platforms. |

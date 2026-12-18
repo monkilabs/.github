@@ -68,6 +68,31 @@ function checkName(name, where) {
   if (name === '' || name === '__proto__' || /[\u0000-\u001f\u007f]/.test(name)) {
     throw new InputError(`${where}: the project name ${JSON.stringify(name)} is empty, reserved or holds a control character`);
   }
+  // A bracket or quote in a name means a list was split as text, such as a
+  // JSON array: its pieces name no project, so the projects it listed would
+  // lose the delete-tests guard without a word.
+  if (/["'[\]]/.test(name)) {
+    throw new InputError(`${where}: the project name ${JSON.stringify(name)} holds a bracket or a quote; give names separated by spaces, commas or newlines, or one JSON array`);
+  }
+}
+
+/** `projects` as text: 'all', names separated by spaces, commas or newlines, or a JSON array of names. */
+function parseProjects(text) {
+  const trimmed = text.trim();
+  if (trimmed === 'all') return 'all';
+  if (trimmed.startsWith('[')) {
+    let list;
+    try {
+      list = JSON.parse(trimmed);
+    } catch {
+      throw new InputError('projects starts with [ but is not a JSON array');
+    }
+    if (!Array.isArray(list) || !list.every((name) => typeof name === 'string')) {
+      throw new InputError('projects as JSON must be an array of names');
+    }
+    return list;
+  }
+  return trimmed.split(/[\s,]+/).filter(Boolean);
 }
 
 /** `name` is how the file is named in a message: as its input gave it. */
@@ -307,8 +332,7 @@ export function readOptions(env) {
   const toleranceText = (env.TOLERANCE ?? '').trim() || '0.3';
   const tolerance = Number(toleranceText);
   if (!Number.isFinite(tolerance) || tolerance < 0) throw new InputError(`tolerance must be a number of points, 0 or more, got '${toleranceText}'`);
-  const projectsText = env.PROJECTS ?? 'all';
-  const projects = projectsText.trim() === 'all' ? 'all' : projectsText.split(/[\s,]+/).filter(Boolean);
+  const projects = parseProjects(env.PROJECTS ?? 'all');
   if (projects !== 'all') for (const project of projects) checkName(project, 'projects');
   if (mode === 'ratchet' && (floor !== '' || floorFromDefaultBranch)) {
     throw new InputError('A floor is for check mode: ratchet runs on the default branch, whose baseline is its own');
