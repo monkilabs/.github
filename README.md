@@ -23,6 +23,7 @@ repository root: neither has a working-directory input.
 | --- | --- | --- |
 | [`nx-ci.yml`](#nx-ciyml) | reusable workflow | Lints, typechecks, tests and builds the Nx projects a change affects |
 | [`setup-nx`](#setup-nx) | composite action | Base branch, Node, npm dependencies and the Nx cache for a CI job |
+| [`convex-e2e.yml`](#convex-e2eyml) | reusable workflow | Runs the Playwright e2e projects a change affects against a throwaway Convex backend, and fails when they ran no test |
 | [`convex-local-backend`](#convex-local-backend) | composite action | Starts a throwaway Convex backend in the job, pushes the functions to it, and exposes its URL and admin key |
 | [`e2e-gate`](#e2e-gate) | composite action | Decides which Nx e2e projects a change affects before setup, and fails when a chosen one ran no test |
 | [`pin-check.yml`](#pin-checkyml) | reusable workflow | Fails when an action is not pinned to a commit SHA with a version comment |
@@ -148,6 +149,117 @@ jobs:
             .nx/cache
             .nx/workspace-data
           key: ${{ steps.nx.outputs.nx-cache-key }}
+```
+
+## convex-e2e.yml
+
+`.github/workflows/convex-e2e.yml`. One job, `Playwright`: the Playwright e2e
+projects a change affects, against a throwaway Convex backend started inside
+the job. In order: the gate's files stage (git only, so a change to CI files
+alone costs a checkout and seconds), setup-nx, the gate's nx stage, the
+backend with the checkout's functions, your `prepare-command`, the Playwright
+browsers (cached per Playwright version and browser set), your
+`build-command`, the chosen projects' e2e target, by name and uncached, and
+the check that each ran a test. The reports are uploaded when the job fails.
+Built on [`e2e-gate`](#e2e-gate) and
+[`convex-local-backend`](#convex-local-backend). A job with steps of its own
+(two projects that need different environments, a second lane against a stub,
+a check between the build and the run) uses those directly: a reusable
+workflow cannot take steps.
+
+Each e2e project's Playwright config must write a JSON report in CI to
+`report-path` (see [`e2e-gate`](#e2e-gate)). The calling workflow's file
+counts as machinery: a change to it runs every e2e project. No Nx cache is
+restored or saved.
+
+Inputs:
+
+| Input | Default | Meaning |
+| --- | --- | --- |
+| `build-command` | empty | Builds what the specs serve, such as `npx nx build web --skip-nx-cache`. Runs after the backend and the browsers, with the backend's URL in the variables `convex-url-env` names. Empty: no build step. |
+| `prepare-command` | empty | Runs after the backend is up, before the browsers and the build: seed data, fakes of outside services, files the build reads. `npx convex run` reaches the backend. |
+| `target` | `e2e` | The e2e target. The gate chooses among the projects that have it. |
+| `configuration` | empty | The target's configuration, such as `ci`. Empty: the target's default. |
+| `e2e-args` | empty | Arguments for Playwright after `--`, such as `--max-failures=5`. Split on spaces. |
+| `parallel` | `1` | How many e2e projects run at once. Each usually starts the app on the same port. |
+| `browsers` | `chromium` | Playwright browsers to install, separated by spaces. |
+| `all-projects` | `false` | Run every e2e project, whatever changed. Off a pull request, every project runs anyway. |
+| `machinery` | empty | Regular expressions, one per line, for files that decide how E2E runs but that no e2e project owns. A change to one runs every e2e project. |
+| `skip` | `^\.github/` | Regular expressions, one per line. When every changed file matches one, E2E is skipped. |
+| `scope-command` | empty | As in [`e2e-gate`](#e2e-gate): prints `all <reason>` or `affected <reason>`. |
+| `env` | empty | Extra environment for every step from the backend on, one `NAME=value` per line. Not for secrets. |
+| `convex-url-env` | empty | Variables to set to the backend's URL, such as `NEXT_PUBLIC_CONVEX_URL VITE_CONVEX_URL`. |
+| `convex-site-url-env` | empty | Variables to set to its HTTP actions URL. |
+| `convex-env` | empty | Variables to set on the backend before the push, one `NAME=value` per line. Not for secrets. |
+| `convex-auth-keys` | `false` | Sets `JWT_PRIVATE_KEY` and `JWKS` on the backend, a key pair made for this run, for Convex Auth. |
+| `convex-version` | empty | The backend version. Empty: the latest. |
+| `convex-function-logs` | `false` | Streams the functions' logs and prints them when the job fails. |
+| `report-path` | `dist/.playwright/apps/{project}/results.json` | Where each project's JSON report is; `{project}` stands for the project. |
+| `report-dir` | `dist/.playwright/apps/` | The directory uploaded when the job fails. |
+| `artifact-name` | `playwright-report` | The uploaded report's name. Give each call its own when one workflow calls this twice. |
+| `runner` | `ubuntu-24.04-arm` | Runner label. |
+| `timeout-minutes` | `20` | The job's time limit. |
+| `node-version` | empty | A Node version spec, such as `24`. Wins over `node-version-file`. |
+| `node-version-file` | `.nvmrc` | The file that names the Node version. |
+| `dependency-cache` | `npm` | `npm` or `node-modules`, as in `setup-nx`. |
+
+Secrets: one, `secret-env`, optional. A reusable workflow reads only the
+secrets it names, and `secrets: inherit` would hand every secret you have to a
+shared job, so you compose this one from your own secrets, one `NAME=value`
+per line, as below. The first step masks each value. The prepare, build and
+test steps export them to your commands and unset the variable that carried
+them; they are never written to the job's environment, so setup-nx, the
+caches, the backend action and the upload never get them. Limits:
+
+- A value cannot hold a line break; such a secret is refused. Store a PEM key
+  on one line, or base64-encoded, and decode it in your command.
+- An empty value, which is what a pull request from a fork or Dependabot
+  gets, leaves the variable unset. A command that needs it must check.
+- Every process your commands start inherits them, the app under test
+  included.
+- A secret your Convex functions read goes on the backend from
+  `prepare-command`, with `npx convex env set`, not in `convex-env`.
+
+Public values (a site URL, a test key) go in `env`, which is not masked.
+Permissions: `contents: read`. The check is named
+`<your job's name> / Playwright`.
+
+```yaml
+name: E2E
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+  push:
+    branches: [main]
+
+concurrency:
+  group: e2e-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  e2e:
+    name: E2E
+    if: github.event.pull_request.draft != true
+    uses: monkilabs/.github/.github/workflows/convex-e2e.yml@<sha> # v1.0.0
+    with:
+      convex-auth-keys: true
+      convex-env: |
+        SITE_URL=http://localhost:3000
+      convex-url-env: NEXT_PUBLIC_CONVEX_URL
+      prepare-command: npx convex run seed:e2e
+      build-command: npx nx build web --skip-nx-cache
+      configuration: ci
+      machinery: |
+        ^convex/seed\.ts$
+      env: |
+        NEXT_PUBLIC_SITE_URL=http://localhost:3000
+    secrets:
+      secret-env: |
+        ANALYTICS_KEY=${{ secrets.ANALYTICS_KEY }}
 ```
 
 ## convex-local-backend
