@@ -23,6 +23,8 @@ repository root: neither has a working-directory input.
 | --- | --- | --- |
 | [`nx-ci.yml`](#nx-ciyml) | reusable workflow | Lints, typechecks, tests and builds the Nx projects a change affects |
 | [`setup-nx`](#setup-nx) | composite action | Base branch, Node, npm dependencies and the Nx cache for a CI job |
+| [`convex-local-backend`](#convex-local-backend) | composite action | Starts a throwaway Convex backend in the job, pushes the functions to it, and exposes its URL and admin key |
+| [`e2e-gate`](#e2e-gate) | composite action | Decides which Nx e2e projects a change affects before setup, and fails when a chosen one ran no test |
 | [`pin-check.yml`](#pin-checkyml) | reusable workflow | Fails when an action is not pinned to a commit SHA with a version comment |
 | [`docker-check.yml`](#docker-checkyml) | reusable workflow | Builds a Dockerfile on a pull request, pushing nothing |
 | [`build-web-image`](#build-web-image) | composite action | Builds a web image natively, pushes it to GHCR by digest and signs the digest with keyless cosign |
@@ -146,6 +148,168 @@ jobs:
             .nx/cache
             .nx/workspace-data
           key: ${{ steps.nx.outputs.nx-cache-key }}
+```
+
+## convex-local-backend
+
+`actions/convex-local-backend`. Starts a throwaway Convex backend inside the
+job, listening on 127.0.0.1 only, and pushes the checkout's functions to it, so
+E2E specs can sign in and write data with no deployment and no stored Convex
+secret. It runs the backend binary from Convex's GitHub release, the version
+the Convex CLI would download, and keeps it in the Actions cache once per
+version, runner OS and architecture. The instance secret is random for each
+run, and the admin key made from it is masked. The header of
+`actions/convex-local-backend/action.yml` lists the steps.
+
+Check out and install your dependencies first (setup-nx does both): the push
+runs the `convex` package from your `node_modules`, version 1.33 or later,
+whose `--env-file` reliably names the deployment. The push reads its
+deployment from that env file only, so neither a `.env.local` nor the job's
+environment can redirect it.
+Seed data, fakes of outside services and checks of your own are steps after
+this one; with `export-env`, their `npx convex run` reaches this backend.
+
+Runs on Linux and macOS runners, x64 and ARM, with Node 22 or later. Nothing
+to clean up on a GitHub-hosted runner, which stops a job's processes when the
+job ends. To free the ports sooner, kill the `pid` output, and
+`function-logs-pid` with `function-logs`. A failed run stops what it started.
+
+Inputs:
+
+| Input | Default | Meaning |
+| --- | --- | --- |
+| `version` | empty | The backend version, such as `precompiled-2026-12-17-eff3605`. Empty: the latest, as the Convex CLI resolves it. |
+| `port` | `3210` | The backend's port on 127.0.0.1. HTTP actions take the next one. |
+| `instance-name` | `e2e` | The instance name, the part of the admin key before the `\|`. |
+| `env` | empty | Variables to set on the backend before the push, one `NAME=value` per line. Not for secrets: it is part of your workflow file. |
+| `convex-auth-keys` | `false` | `true` sets `JWT_PRIVATE_KEY` and `JWKS`, a key pair made for this run, as Convex Auth reads them. |
+| `push` | `true` | `false` starts the backend without pushing the functions. |
+| `typecheck` | `disable` | The push's `--typecheck`: `enable`, `try` or `disable`. |
+| `push-timeout-seconds` | `300` | How long the push may run before it is stopped. |
+| `ready-timeout-seconds` | `120` | How long the backend may take to answer after it starts. |
+| `attempts` | `3` | Tries for the version lookup and for the download. |
+| `retry-seconds` | `20` | The pause before a retry, times the attempt number. |
+| `cache` | `true` | Keeps the binary in the Actions cache. |
+| `export-env` | `true` | Writes `CONVEX_SELF_HOSTED_URL` and `CONVEX_SELF_HOSTED_ADMIN_KEY` to the job's environment. Refuses when a deploy key or `CONVEX_DEPLOYMENT` is set, either of which would win over them. |
+| `url-env` | empty | Variables to set to the backend's URL for later steps, separated by spaces, such as `NEXT_PUBLIC_CONVEX_URL`. |
+| `site-url-env` | empty | Variables to set to its HTTP actions URL. |
+| `function-logs` | `false` | `true` streams the functions' logs to the `function-log-file` output. |
+
+Outputs: `url`, `site-url`, `admin-key` (masked), `env-file` (for
+`npx convex <command> --env-file <file>`), `version`, `pid`, `log-file`,
+`function-log-file` and `function-logs-pid`. Secrets: none; the admin key is
+made in the job. A secret your functions read goes on the backend in a step
+after this one, with `npx convex env set`. Permissions: `contents: read`.
+
+```yaml
+      - name: Start a throwaway Convex backend
+        id: backend
+        uses: monkilabs/.github/actions/convex-local-backend@<sha> # v1.0.0
+        with:
+          convex-auth-keys: true
+          env: |
+            SITE_URL=http://localhost:3000
+          url-env: NEXT_PUBLIC_CONVEX_URL
+
+      - name: Seed the backend
+        run: npx convex run seed:e2e
+
+      - name: Build the web app
+        run: npx nx build web --skip-nx-cache
+```
+
+## e2e-gate
+
+`actions/e2e-gate`. Decides which Nx e2e projects a change needs before the
+job pays for browsers and a build, and checks afterwards that each one ran a
+test, so an E2E check cannot go green having tested nothing. One call per
+stage:
+
+- `files`, before any setup, with git and the runner's Node only: `run` when
+  a machinery file changed (the calling workflow's file is one), `skip` when
+  every changed file matches `skip`, else `nx`. Off a pull request, every e2e
+  project runs.
+- `nx`, after setup-nx: names the e2e projects to run. All of them when the
+  files stage said `run` or the scope command printed `all`, else the ones
+  `nx show projects --affected` names; none is `skip`.
+- `ran`, after the run: each project in `projects` needs a Playwright JSON
+  report at `report-path` with a passed test. No report, or only skipped
+  tests, fails.
+
+Every answer it cannot reach cleanly (a failed fetch, an Nx error, a failing
+scope command) is `run`, and the reason goes to the job summary either way.
+Run the projects the nx stage names, by name and with `--skip-nx-cache`,
+rather than `nx affected` again: for a change to machinery alone, `nx affected`
+selects nothing and passes. Delete the reports before the run, so a stale one
+cannot pass the check. Each project's Playwright config needs a JSON reporter
+in CI, such as `['json', { outputFile: 'results.json' }]` written to
+`report-path`.
+
+Inputs:
+
+| Input | Default | Meaning |
+| --- | --- | --- |
+| `stage` | required | `files`, `nx` or `ran`. |
+| `base-ref` | the pull request's base | Fetched as `origin/<base-ref>`. Empty (not a pull request): every e2e project runs. |
+| `all-projects` | `false` | files, nx: `true` runs every e2e project, whatever changed. |
+| `machinery` | empty | files: regular expressions, one per line, for files that decide how E2E runs but that no project owns (the job's scripts, the seed, fakes of outside services). A change to one runs every e2e project. |
+| `workflow-ref` | the running workflow | files: its file counts as machinery. Empty: none. |
+| `skip` | `^\.github/` | files: regular expressions, one per line. When every changed file matches one: `skip`. |
+| `files-verdict` | `nx` | nx: the files stage's verdict. `run` names every e2e project without asking Nx. |
+| `target` | `e2e` | nx: the e2e target; the projects that have it are the ones the gate chooses from. |
+| `scope-command` | empty | nx: a command that prints `all <reason>` when the change affects every project (a root tool every project runs through but none imports) or `affected <reason>`. It reads `NX_BASE` and `NX_HEAD`. Failing, or printing anything else, runs every e2e project. |
+| `expected-projects` | empty | nx: the e2e projects your job runs, one step each, separated by spaces. Fails when Nx's list differs, so a new project cannot go unrun. |
+| `projects` | empty | ran: the projects that had to run, the nx stage's `projects` output. |
+| `only` | empty | ran: check only this project, and only when `projects` names it. For a job that runs each project in a step of its own. |
+| `report-path` | `dist/.playwright/apps/{project}/results.json` | ran: where each project's JSON report is; `{project}` stands for the project. |
+
+Outputs: `verdict` (`run`, `skip`, or `nx` from the files stage), `reason`,
+and from the nx stage `projects`, separated by spaces, and `projects-json`, the
+same as a JSON array. Secrets: none. Permissions: `contents: read`; the files
+stage fetches the base branch with the checkout's token.
+
+```yaml
+    steps:
+      - uses: actions/checkout@<sha> # v7.0.1
+        with:
+          fetch-depth: 1
+
+      - name: Classify the change for E2E
+        id: files
+        uses: monkilabs/.github/actions/e2e-gate@<sha> # v1.0.0
+        with:
+          stage: files
+          machinery: |
+            ^scripts/e2e-
+            ^convex/seed\.ts$
+
+      - name: Set up the Nx workspace
+        if: steps.files.outputs.verdict != 'skip'
+        uses: monkilabs/.github/actions/setup-nx@<sha> # v1.0.0
+
+      - name: Ask Nx which e2e projects run
+        id: gate
+        if: steps.files.outputs.verdict != 'skip'
+        uses: monkilabs/.github/actions/e2e-gate@<sha> # v1.0.0
+        with:
+          stage: nx
+          files-verdict: ${{ steps.files.outputs.verdict }}
+
+      # The backend, the browsers and the build, each with
+      # if: steps.gate.outputs.verdict == 'run'
+
+      - name: Run web-e2e
+        if: contains(fromJSON(steps.gate.outputs.projects-json || '[]'), 'web-e2e')
+        run: |
+          rm -f dist/.playwright/apps/web-e2e/results.json
+          npx nx run web-e2e:e2e --skip-nx-cache
+
+      - name: Check that E2E ran tests
+        if: steps.gate.outputs.verdict == 'run'
+        uses: monkilabs/.github/actions/e2e-gate@<sha> # v1.0.0
+        with:
+          stage: ran
+          projects: ${{ steps.gate.outputs.projects }}
 ```
 
 ## pin-check.yml

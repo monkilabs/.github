@@ -1,0 +1,129 @@
+# Decides which e2e projects a change needs, and afterwards checks that they
+# really ran tests. Three stages, one call each, so a job pays for browsers
+# and builds only when an e2e project is affected, and its E2E check can
+# never go green having tested nothing.
+#
+#   files  Before any setup; needs only git and the runner's Node. Answers
+#          `run` when a machinery file changed (the workflow running this
+#          gate is one), `skip` when every changed file matches a skip
+#          pattern, else `nx`. Every project runs off a pull request.
+#   nx     After dependencies are installed. Names the e2e projects to run:
+#          all when the files stage said run or the scope command says every
+#          project is affected, else the ones Nx names as affected, or none.
+#   ran    After the run. Each project in `projects` must have a Playwright
+#          JSON report with a passed test: no report (Nx ran no task, the
+#          step was skipped) or only skipped tests fails.
+#
+# Run the projects the nx stage names, by name: never ask `nx affected` again
+# at run time (gate.mjs says why), and never from the Nx cache, where a
+# replayed pass proves nothing about this change. Delete each report before
+# the run, so a stale one cannot stand in for it.
+#
+# Every answer the gate cannot reach cleanly is `run`. The reason goes to the
+# job summary either way. gate.mjs has the rules.
+#
+# CALLER'S JOB: check out first (the merge commit, actions/checkout's default
+# on a pull request). For the nx stage, install the workspace (setup-nx). For
+# the ran stage, make the Playwright config write a JSON report in CI to
+# `report-path`.
+name: E2E gate
+description: 'Decide which Nx e2e projects a change affects before paying for setup, and fail afterwards when a chosen project ran no test.'
+
+inputs:
+  stage:
+    description: '`files`, `nx` or `ran`.'
+    required: true
+  base-ref:
+    description: The pull request's base branch, fetched as origin/<base-ref>. Empty (any event but a pull request) runs every e2e project.
+    required: false
+    default: ${{ github.base_ref }}
+  all-projects:
+    description: "files and nx: 'true' runs every e2e project, whatever changed."
+    required: false
+    default: 'false'
+  machinery:
+    description: >
+      files: regular expressions, one per line, for files that decide how E2E
+      runs but that no e2e project owns (the job's scripts, the backend seed,
+      fakes of outside services). A change to one forces a run.
+    required: false
+    default: ''
+  workflow-ref:
+    description: "files: the workflow running the gate, as owner/repo/<file>@<ref>. Its file counts as machinery. Empty: none."
+    required: false
+    default: ${{ github.workflow_ref }}
+  skip:
+    description: "files: regular expressions, one per line. When every changed file matches one, no e2e project can be affected: skip."
+    required: false
+    default: ^\.github/
+  files-verdict:
+    description: "nx: the files stage's verdict. `run` names every e2e project without asking Nx."
+    required: false
+    default: nx
+  target:
+    description: "nx: the e2e target. Its projects are the ones the gate chooses from."
+    required: false
+    default: e2e
+  scope-command:
+    description: >
+      nx: a command that prints `all <reason>` when the change affects every
+      project (a root tool every project runs through but none imports), or
+      `affected <reason>`. It reads NX_BASE and NX_HEAD. Empty: Nx decides.
+      Failing or printing anything else runs every e2e project.
+    required: false
+    default: ''
+  expected-projects:
+    description: >
+      nx: the e2e projects a job runs itself, one step each, separated by
+      spaces. The gate fails when Nx's list differs, so a new project cannot
+      go unrun. Empty: no such check.
+    required: false
+    default: ''
+  projects:
+    description: "ran: the projects that had to run, the nx stage's `projects` output."
+    required: false
+    default: ''
+  only:
+    description: "ran: check only this project, and only when `projects` names it. For a job that runs each project in a step of its own."
+    required: false
+    default: ''
+  report-path:
+    description: "ran: where each project's Playwright JSON report is; `{project}` stands for the project."
+    required: false
+    default: dist/.playwright/apps/{project}/results.json
+
+outputs:
+  verdict:
+    description: "`run`, `skip`, or (files stage) `nx`: ask the nx stage."
+    value: ${{ steps.gate.outputs.verdict }}
+  reason:
+    description: Why, as written to the job summary.
+    value: ${{ steps.gate.outputs.reason }}
+  projects:
+    description: "nx: the projects to run, separated by spaces; empty on skip."
+    value: ${{ steps.gate.outputs.projects }}
+  projects-json:
+    description: "nx: the same as a JSON array, for `contains(fromJSON(...), 'web-e2e')`."
+    value: ${{ steps.gate.outputs.projects-json }}
+
+runs:
+  using: composite
+  steps:
+    - name: Gate
+      id: gate
+      shell: bash
+      env:
+        STAGE: ${{ inputs.stage }}
+        BASE_REF: ${{ inputs.base-ref }}
+        ALL_PROJECTS: ${{ inputs.all-projects }}
+        MACHINERY: ${{ inputs.machinery }}
+        WORKFLOW_REF: ${{ inputs.workflow-ref }}
+        SKIP: ${{ inputs.skip }}
+        FILES_VERDICT: ${{ inputs.files-verdict }}
+        TARGET: ${{ inputs.target }}
+        SCOPE_COMMAND: ${{ inputs.scope-command }}
+        EXPECTED_PROJECTS: ${{ inputs.expected-projects }}
+        PROJECTS: ${{ inputs.projects }}
+        ONLY: ${{ inputs.only }}
+        REPORT_PATH: ${{ inputs.report-path }}
+      run: node "$GITHUB_ACTION_PATH/gate.mjs" "$STAGE"
