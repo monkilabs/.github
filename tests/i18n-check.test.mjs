@@ -6,7 +6,7 @@ import assert from 'node:assert/strict';
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { afterEach, describe, it } from 'node:test';
-import { REPO_ROOT, cleanUp, findStep, readAction, runStep, scratchDir } from './harness.mjs';
+import { REPO_ROOT, cleanUp, findStep, readAction, readWorkflow, runStep, scratchDir } from './harness.mjs';
 import { loadCatalogs, scanJson } from '../actions/i18n-check/catalog.mjs';
 import {
   checkCatalogs,
@@ -488,5 +488,34 @@ describe('i18n-check: the action', () => {
     const r = runStep(step, { cwd: root, env: { ...defaults, GITHUB_ACTION_PATH: actionPath, MESSAGES_DIR: 'messages' } });
     assert.equal(r.code, 0, r.out);
     assert.match(r.out, /2 locale\(s\) \(de, en\) in a folder per locale, source en with 1 key\(s\)\.\nNo errors\./);
+  });
+});
+
+describe('i18n-check: the reusable workflow', () => {
+  const action = readAction('i18n-check');
+  const workflow = readWorkflow('i18n-check.yml');
+  const step = workflow.jobs.check.steps.find((s) => s.name === 'Check the translation catalogs');
+
+  it('pins the action by full commit SHA, since ./actions would resolve in the caller', () => {
+    assert.match(step.uses, /^monkilabs\/\.github\/actions\/i18n-check@[0-9a-f]{40}$/);
+  });
+
+  it('offers every input of the action, with the same default, and passes each one on', () => {
+    // A YAML 1.1 reader (PyYAML) reads the key `on` as the boolean true.
+    const inputs = (workflow.on ?? workflow.true).workflow_call.inputs;
+    for (const [name, spec] of Object.entries(action.inputs)) {
+      assert.ok(inputs[name], `the workflow has no ${name} input`);
+      assert.equal(inputs[name].required, spec.required, name);
+      assert.equal(inputs[name].default ?? '', spec.default ?? '', name);
+      assert.equal(step.with[name], `\${{ inputs.${name} }}`, name);
+    }
+    assert.deepEqual(Object.keys(step.with).sort(), Object.keys(action.inputs).sort());
+  });
+
+  it('reads the repository and nothing more', () => {
+    assert.deepEqual(workflow.permissions, { contents: 'read' });
+    const checkout = workflow.jobs.check.steps.find((s) => s.name === 'Checkout');
+    assert.equal(checkout.with['persist-credentials'], false);
+    assert.ok(workflow.jobs.check['timeout-minutes']);
   });
 });

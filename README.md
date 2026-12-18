@@ -25,6 +25,7 @@ repository root: neither has a working-directory input.
 | [`setup-nx`](#setup-nx) | composite action | Base branch, Node, npm dependencies and the Nx cache for a CI job |
 | [`pin-check.yml`](#pin-checkyml) | reusable workflow | Fails when an action is not pinned to a commit SHA with a version comment |
 | [`docker-check.yml`](#docker-checkyml) | reusable workflow | Builds a Dockerfile on a pull request, pushing nothing |
+| [`i18n-check.yml`](#i18n-checkyml) | reusable workflow and composite action | Checks next-intl JSON catalogs against the source locale: keys, empty messages, ICU syntax and arguments |
 | [`build-web-image`](#build-web-image) | composite action | Builds a web image natively, pushes it to GHCR by digest and signs the digest with keyless cosign |
 | [`deploy-convex`](#deploy-convex) | composite action | Pushes Convex functions with a timeout and gateway-error retries, after an optional plane check |
 | [`deploy-dokku`](#deploy-dokku) | composite action | Verifies an image's signature and deploys it to a Dokku app by digest over SSH |
@@ -222,6 +223,100 @@ jobs:
       file: apps/web/Dockerfile
       build-args: |
         NEXT_PUBLIC_SITE_URL=https://example.com
+```
+
+## i18n-check.yml
+
+`.github/workflows/i18n-check.yml`, built on the composite action
+`actions/i18n-check`. Checks next-intl JSON message catalogs against the
+source locale's, and fails with an annotation on the catalog line. One job on
+`ubuntu-slim`, `Translation catalogs`: it sets up Node and installs nothing.
+A job that already has a checkout (an Nx job, say) runs the action as a step
+instead, with the same inputs.
+
+It reads one file per locale (`messages/en.json`) or a folder per locale with
+a namespace per file (`messages/en/common.json` holds `common.*`), whichever
+the source locale uses. It fails:
+
+- a key the source has and a locale lacks, or one a locale has and the source
+  does not;
+- an empty message, or a value that is not a string (an array is left alone,
+  for `t.raw`);
+- a message next-intl cannot parse, such as a plural or select without
+  `other`;
+- a translation that adds or drops an argument or a rich-text tag, uses an
+  argument as another kind (a plain value where the source has a select or a
+  date), or gives a select other branches than the source's;
+- a key written twice in one object, or one with a dot in its name.
+
+A plain `{count}` in one language and a plural on it in another is accepted:
+which one a sentence needs depends on the language. A translation that leaves
+out a select is a warning, since its language may not make that choice.
+Plural branches are never compared with the source's; `plural-categories`
+checks them against each language's CLDR rules instead.
+
+The scan behind `unknown-keys` and `unused-keys` follows `useTranslations`,
+`getTranslations` and `createTranslator` calls with a literal namespace, and
+literal keys on them. It cannot see a translator made in a helper, which is
+what `dynamic-keys` is for; the header of `actions/i18n-check/usage.mjs` says
+what else it cannot see.
+
+Inputs:
+
+| Input | Default | Meaning |
+| --- | --- | --- |
+| `messages-dir` | required | The catalogs' directory, relative to the repository root. |
+| `source-locale` | `en` | The locale every other catalog is checked against. |
+| `allow-missing` | empty | Locales that may lack keys, or `*`: a catalog still being translated, in an app that falls back to the source. Their missing keys are counted, not failed. |
+| `ignore-keys` | empty | Key patterns left out of every check. `*` matches within one segment, `**` across segments: `legal.**`, `**.few`. |
+| `plural-categories` | `off` | `known`: no plural branch for a category the language lacks (`few` in German). `complete`: also a branch for each category a whole number selects (Czech `few` for 2 to 4). |
+| `locale-tags` | empty | For `plural-categories`: `locale=language` pairs for a locale named otherwise than its language's tag, such as `cz=cs`. An unknown name fails; another language's tag does not (`se` is Northern Sami, not Swedish), so map it. |
+| `source-dirs` | empty | For the two scans: the directories whose code reads the catalog. Tests, stories, `node_modules` and hidden folders are skipped. |
+| `unknown-keys` | `off` | `warn` or `error`: a literal key the code reads that the source catalog lacks. |
+| `unused-keys` | `off` | `warn` or `error`: a source key no code reads. |
+| `dynamic-keys` | empty | For `unused-keys`: key patterns the code reads where the scan cannot see, never reported unused. |
+| `node-version` | `24` | Workflow only: the Node version. The plural check reads the CLDR rules built into Node. |
+| `runner` | `ubuntu-slim` | Workflow only: runner label. |
+| `timeout-minutes` | `5` | Workflow only: the job's time limit. |
+
+Lists are separated by spaces or lines. Quote a pattern that starts with `*`
+(`ignore-keys: '**.few'`): YAML reads a bare `*` as an alias. One catalog
+directory per call: call it once for each. Outputs: none. Secrets: none. Permissions:
+`contents: read`. The action needs a checkout and Node 20 or later.
+
+```yaml
+name: Translations
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+    paths:
+      - 'apps/web/messages/**'
+      - 'apps/web/src/**'
+      - '.github/workflows/translations.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  catalogs:
+    if: github.event.pull_request.draft == false
+    uses: monkilabs/.github/.github/workflows/i18n-check.yml@<sha> # v1.0.0
+    with:
+      messages-dir: apps/web/messages
+      plural-categories: complete
+      locale-tags: cz=cs
+      source-dirs: apps/web/src
+      unknown-keys: error
+```
+
+As a step in a job of your own:
+
+```yaml
+      - name: Check the translation catalogs
+        uses: monkilabs/.github/actions/i18n-check@<sha> # v1.0.0
+        with:
+          messages-dir: apps/web/messages
 ```
 
 ## The deploy actions
