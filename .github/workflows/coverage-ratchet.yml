@@ -207,7 +207,7 @@ jobs:
 
       - name: Raise the baseline and push it
         id: ratchet
-        uses: monkilabs/.github/actions/coverage-ratchet@cc29a659b5d4f130cd68f48348cc5e8a33e52b54 # monkilabs/.github#11
+        uses: monkilabs/.github/actions/coverage-ratchet@fccccce9f4a4b52eed5d9d82894510bd6162cb68 # monkilabs/.github#11
         with:
           mode: ratchet
           baseline: ${{ inputs.baseline }}

@@ -218,7 +218,7 @@ jobs:
 
       - name: Classify the change for E2E
         id: files
-        uses: monkilabs/.github/actions/e2e-gate@1045d5216d289e3351129c68ef1342a2533b2339 # monkilabs/.github#11
+        uses: monkilabs/.github/actions/e2e-gate@fccccce9f4a4b52eed5d9d82894510bd6162cb68 # monkilabs/.github#11
         with:
           stage: files
           all-projects: ${{ inputs.all-projects }}
@@ -236,7 +236,7 @@ jobs:
       - name: Ask Nx which e2e projects run
         id: gate
         if: steps.files.outputs.verdict != 'skip'
-        uses: monkilabs/.github/actions/e2e-gate@1045d5216d289e3351129c68ef1342a2533b2339 # monkilabs/.github#11
+        uses: monkilabs/.github/actions/e2e-gate@fccccce9f4a4b52eed5d9d82894510bd6162cb68 # monkilabs/.github#11
         with:
           stage: nx
           files-verdict: ${{ steps.files.outputs.verdict }}
@@ -267,7 +267,7 @@ jobs:
       - name: Start a throwaway Convex backend
         id: backend
         if: steps.gate.outputs.verdict == 'run'
-        uses: monkilabs/.github/actions/convex-local-backend@1045d5216d289e3351129c68ef1342a2533b2339 # monkilabs/.github#11
+        uses: monkilabs/.github/actions/convex-local-backend@fccccce9f4a4b52eed5d9d82894510bd6162cb68 # monkilabs/.github#11
         with:
           version: ${{ inputs.convex-version }}
           env: ${{ inputs.convex-env }}
@@ -397,7 +397,7 @@ jobs:
       # there cannot skip both.
       - name: Check that E2E ran tests
         if: steps.gate.outputs.verdict == 'run'
-        uses: monkilabs/.github/actions/e2e-gate@1045d5216d289e3351129c68ef1342a2533b2339 # monkilabs/.github#11
+        uses: monkilabs/.github/actions/e2e-gate@fccccce9f4a4b52eed5d9d82894510bd6162cb68 # monkilabs/.github#11
         with:
           stage: ran
           projects: ${{ steps.gate.outputs.projects }}

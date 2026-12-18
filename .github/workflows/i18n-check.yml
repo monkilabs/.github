@@ -113,7 +113,7 @@ jobs:
           package-manager-cache: false
 
       - name: Check the translation catalogs
-        uses: monkilabs/.github/actions/i18n-check@789f7bef43c4d568f46e98b669679c3917077d62 # monkilabs/.github#11
+        uses: monkilabs/.github/actions/i18n-check@fccccce9f4a4b52eed5d9d82894510bd6162cb68 # monkilabs/.github#11
         with:
           messages-dir: ${{ inputs.messages-dir }}
           source-locale: ${{ inputs.source-locale }}
