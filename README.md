@@ -903,7 +903,10 @@ With a floor, the count comes from the floor: where the floor raised the
 number, the floor's count; otherwise the lower of the two, and none at all
 when the floor lists the project without that count. A pull request can edit
 its counts as easily as its percentages, and the floor's whole-file check
-compares only the percentages.
+compares only the percentages. So, as with an edit to the workflow or the
+action's pin, the counts are only as sound as the review of a change to the
+baseline file. A raised count that merges forgives a later fall, until the
+next write of the file records the measured counts again.
 
 **When the counts are written.** Ratchet mode writes the file when a
 percentage changed, or when a measured project's entry lacks a count the run
