@@ -1,6 +1,7 @@
 # Reusable post-merge coverage ratchet: on the default branch, after each
 # merge, measure every project's coverage, raise the committed baseline file to
-# what was measured (never lower), and push it to the default branch.
+# what was measured (never lower, but where covered code was removed; see the
+# action), and push it to the default branch.
 #
 # WHY AFTER THE MERGE. A pull request's test job checks its coverage against
 # the baseline with actions/coverage-ratchet in check mode, and writes
@@ -108,10 +109,10 @@ on:
         default: ''
     outputs:
       changed:
-        description: "'true' when the run raised the baseline."
+        description: "'true' when the run rewrote the baseline."
         value: ${{ jobs.ratchet.outputs.changed }}
       pushed:
-        description: "'true' when the run pushed the raised baseline."
+        description: "'true' when the run pushed the rewritten baseline."
         value: ${{ jobs.ratchet.outputs.pushed }}
 
 permissions:
@@ -207,7 +208,7 @@ jobs:
 
       - name: Raise the baseline and push it
         id: ratchet
-        uses: monkilabs/.github/actions/coverage-ratchet@3bc25371edbbc739db86e7422e50ec433a2e2f69 # monkilabs/.github#11
+        uses: monkilabs/.github/actions/coverage-ratchet@ec8d2ac8cae983a674bf013a297794e9bfc389c5 # monkilabs/.github#12
         with:
           mode: ratchet
           baseline: ${{ inputs.baseline }}

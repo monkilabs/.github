@@ -9,8 +9,14 @@
 #            below the floor. Writes nothing.
 #   ratchet  On the default branch after each merge, after a coverage run of
 #            every project. Rewrites the baseline upward to what was measured,
-#            never lower; with `push`, commits it and pushes it to the default
-#            branch.
+#            never lower but for the fall below; with `push`, commits it and
+#            pushes it to the default branch.
+#
+# A FALL FROM REMOVED COVERED CODE IS FORGIVEN in both modes, with a notice:
+# when the baseline entry holds the metric's uncovered count and the run's is
+# no higher, the percentage fell because tested code went, not tests. Ratchet
+# then writes the lower percentage, and the run's counts. The script's header
+# says how the counts are kept and when they are written.
 #
 # WHY THE BASELINE RISES ONLY AFTER THE MERGE. A pull request job that pushed
 # its own raised baseline would push with a token whose pushes start no
@@ -75,7 +81,7 @@ inputs:
     required: false
     default: '0.3'
   push:
-    description: "Ratchet mode. 'true' commits a raised baseline and pushes it to the default branch. Needs `contents: write`, and a checkout that kept its credentials."
+    description: "Ratchet mode. 'true' commits a rewritten baseline and pushes it to the default branch. Needs `contents: write`, and a checkout that kept its credentials."
     required: false
     default: 'false'
   commit-message:
