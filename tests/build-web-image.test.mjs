@@ -128,3 +128,52 @@ describe('build-web-image: Verify the pushed architecture', () => {
     assert.ok(r.out.includes('::warning::Could not determine the pushed architecture'));
   });
 });
+
+describe('build-web-image: Sign the image (keyless, by digest)', () => {
+  const step = findStep(action, 'Sign the image (keyless, by digest)');
+  // A cosign that fails its first `failures` calls the way GHCR's lag does
+  // (the manifest lookup gets a 404), then signs. Each call and each wait
+  // leaves a marker line, so the test counts them without reading messages.
+  const fakeCosign = (failures) => `#!/bin/bash
+n=$(( $(cat "$HOME/calls" 2>/dev/null || echo 0) + 1 )); echo "$n" > "$HOME/calls"
+echo "FAKE-COSIGN-CALL"
+if [ "$n" -le ${failures} ]; then echo "HEAD manifests/$3: unexpected status code 404" >&2; exit 1; fi
+echo "signed $3"
+`;
+  const fakeSleep = '#!/bin/sh\necho "FAKE-SLEEP $1"\n';
+  const sign = (failures) => {
+    const r = runStep(step, {
+      env: { REPO: 'ghcr.io/example/app', DIGEST: 'sha256:abc' },
+      fakes: { cosign: fakeCosign(failures), sleep: fakeSleep },
+    });
+    return {
+      ...r,
+      calls: (r.out.match(/^FAKE-COSIGN-CALL$/gm) ?? []).length,
+      waits: [...r.out.matchAll(/^FAKE-SLEEP (\d+)$/gm)].map((m) => Number(m[1])),
+    };
+  };
+
+  it('signs the digest on the first try when the registry serves it', () => {
+    const r = sign(0);
+    assert.equal(r.code, 0);
+    assert.match(r.out, /signed ghcr\.io\/example\/app@sha256:abc/);
+    assert.equal(r.calls, 1);
+    assert.deepEqual(r.waits, []);
+  });
+
+  it('retries a sign that fails while the registry has not caught up, waiting longer each time', () => {
+    const r = sign(3);
+    assert.equal(r.code, 0);
+    assert.equal(r.calls, 4);
+    assert.deepEqual(r.waits, [10, 20, 30]);
+    assert.match(r.out, /attempt 3 of 4/);
+  });
+
+  it('fails after four attempts, naming the digest', () => {
+    const r = sign(4);
+    assert.equal(r.code, 1);
+    assert.equal(r.calls, 4);
+    assert.deepEqual(r.waits, [10, 20, 30]);
+    assert.match(r.out, /could not sign ghcr\.io\/example\/app@sha256:abc after 4 attempts/);
+  });
+});

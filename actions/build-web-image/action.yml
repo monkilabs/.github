@@ -219,4 +219,21 @@ runs:
       env:
         REPO: ${{ inputs.image-repo }}
         DIGEST: ${{ steps.build.outputs.digest }}
-      run: cosign sign --yes "$REPO@$DIGEST"
+      # GHCR can answer 404 for a manifest pushed a few seconds earlier, and
+      # cosign looks the digest up before it signs, so one slow registry read
+      # would fail the release. Retry with backoff; at worst a retry adds a
+      # second signature to the same digest and another Rekor entry, and
+      # `cosign verify` accepts any signature that matches.
+      run: |
+        set -euo pipefail
+        for attempt in 1 2 3 4; do
+          if cosign sign --yes "$REPO@$DIGEST"; then
+            exit 0
+          fi
+          if [ "$attempt" -lt 4 ]; then
+            echo "::warning::cosign sign failed (attempt ${attempt} of 4); retrying in $((attempt * 10)) s"
+            sleep $((attempt * 10))
+          fi
+        done
+        echo "cosign could not sign $REPO@$DIGEST after 4 attempts" >&2
+        exit 1
