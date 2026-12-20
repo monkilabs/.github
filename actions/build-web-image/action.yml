@@ -222,7 +222,8 @@ runs:
       # GHCR can answer 404 for a manifest pushed a few seconds earlier, and
       # cosign looks the digest up before it signs, so one slow registry read
       # would fail the release. Retry with backoff; at worst a retry adds a
-      # second signature to the same digest.
+      # second signature to the same digest and another Rekor entry, and
+      # `cosign verify` accepts any signature that matches.
       run: |
         set -euo pipefail
         for attempt in 1 2 3 4; do
