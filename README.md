@@ -37,6 +37,7 @@ repository root: neither has a working-directory input.
 | `secret-scan.yml` | reusable workflow | Scans commits for secrets; see the header of `.github/workflows/secret-scan.yml` |
 | [`coverage-ratchet`](#coverage-ratchet) | composite action | Checks each project's coverage against a committed baseline file, or raises the baseline and pushes it |
 | [`coverage-ratchet.yml`](#coverage-ratchetyml) | reusable workflow | After a merge, measures every project and pushes the raised coverage baseline |
+| [`spec-check`](#spec-check) | composite action | Checks each unit's `SPEC.md` against its acceptance tests: requirements no test names, tests that name none, open questions |
 
 ## nx-ci.yml
 
@@ -1079,6 +1080,72 @@ jobs:
       node-version: '24'
       env: |
         NODE_OPTIONS=--max-old-space-size=4096
+```
+
+## spec-check
+
+`actions/spec-check`. Checks that each unit's `SPEC.md` and its acceptance
+tests say the same thing. A unit is a folder with a `SPEC.md` and an
+`acceptance/` folder beside it. The action reads text, not code, so the tests
+can be in any language and nothing is installed. A repository with no
+`SPEC.md` passes, so it can be on from the first day.
+
+A spec starts with front matter, and gives each requirement an ID:
+
+```markdown
+---
+id: auth.password-reset
+risk: critical            # critical, standard or low
+owner: identity
+depends_on: [auth.session]
+---
+
+## Requirements
+
+- PWR-1  When someone asks for a reset, the reply is the same whether or not the account exists.
+
+## Always true
+
+- PWR-A1  A code works at most once.
+```
+
+A test names what it proves: `it('PWR-1 answers the same …')`. The action
+fails, with an annotation on the line:
+
+- front matter that is missing, or has no `id`, no `owner`, or another `risk`;
+- two units with one `id`, or a `depends_on` that names no unit;
+- a requirement without an ID, or an ID used twice in the repository;
+- a critical or standard unit with no requirement;
+- a requirement no acceptance test names;
+- an acceptance test that names no requirement, or one its spec lacks;
+- a line that starts with `OPEN:`, a question still waiting for an answer;
+- a `unit.json` that is not JSON, or has another unit's `id`.
+
+An ID in a comment line, or on the line of a skipped test, does not count. The
+action cannot tell whether a test proves its requirement: that is for a
+reviewer, and for mutation testing. A test inside a skipped block is not
+noticed.
+
+Inputs:
+
+| Input | Default | Meaning |
+| --- | --- | --- |
+| `path` | `.` | The directory to search for `SPEC.md` files. |
+| `ignore` | empty | Directories to leave out, separated by spaces or lines. Hidden directories, `node_modules` and build output always are. |
+| `mode` | `error` | `report` turns every problem into a warning, for a repository that is still writing its specs. |
+
+Outputs: none. Secrets: none. Permissions: `contents: read`. The action needs a
+checkout and Node 20 or later.
+
+```yaml
+      - name: Check specs against their tests
+        uses: monkilabs/.github/actions/spec-check@<sha> # v1.3.0
+```
+
+To run it on your machine, from the repository root:
+
+```sh
+node <a clone of monkilabs/.github>/actions/spec-check/check.mjs
 ```
 
 ## Tests
