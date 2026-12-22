@@ -100,6 +100,7 @@ export function parseSpec(text) {
 
   let section = '';
   let fence = null;
+  let comment = false;
   for (let i = start; i < lines.length; i += 1) {
     const line = lines[i];
     const mark = /^\s*(`{3,}|~{3,})/.exec(line)?.[1];
@@ -107,8 +108,16 @@ export function parseSpec(text) {
       if (mark && mark[0] === fence[0] && mark.length >= fence.length && line.trim() === mark) fence = null;
       continue;
     }
+    if (comment) {
+      if (line.includes('-->')) comment = false;
+      continue;
+    }
     if (mark) {
       fence = mark;
+      continue;
+    }
+    if (/^\s*<!--/.test(line)) {
+      comment = !line.includes('-->');
       continue;
     }
     const heading = /^#{1,6}\s+(.+?)\s*#*\s*$/.exec(line);

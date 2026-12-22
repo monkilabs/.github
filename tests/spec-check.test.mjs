@@ -174,6 +174,12 @@ describe('spec-check: the spec itself', () => {
     assert.deepEqual(spec.unnumbered, []);
   });
 
+  it('reads nothing from a comment', () => {
+    const spec = parseSpec(`${FRONT}## Requirements\n\n<!-- One sentence each. -->\n- ABC-1  Real.\n<!--\n- ABC-2  An example.\nOPEN: guidance, not a question\n-->\n- ABC-3  Real too.\n`);
+    assert.deepEqual(spec.requirements.map((r) => r.id), ['ABC-1', 'ABC-3']);
+    assert.deepEqual(spec.open, []);
+  });
+
   it('fails a unit.json that is broken or belongs to another unit', () => {
     assert.deepEqual(problems({ ...GOOD, 'src/reset/unit.json': '{"id":"auth.reset"}' }), []);
     assert.deepEqual(problems({ ...GOOD, 'src/reset/unit.json': '{"id":"auth.login"}' }), ['src/reset/unit.json:1 Record of another unit']);
