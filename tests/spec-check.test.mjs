@@ -81,9 +81,10 @@ describe('spec-check: what passes', () => {
     );
   });
 
-  it('does not follow a link to a directory', () => {
+  it('does not follow a link to a directory or a spec', () => {
     const root = tree(GOOD);
     symlinkSync(path.join(root, 'src'), path.join(root, 'linked'));
+    symlinkSync(path.join(root, 'src/reset/SPEC.md'), path.join(root, 'SPEC.md'));
     assert.equal(checkSpecs(root).units.length, 1);
   });
 });
