@@ -74,7 +74,7 @@ function scalar(raw) {
  * `key: [a, b]`, and a list with one `- item` a line.
  */
 export function parseSpec(text) {
-  const lines = text.replace(/^\uFEFF/, '').split(/\r?\n/);
+  const lines = text.split(/\r?\n/);
   const spec = { front: null, requirements: [], unnumbered: [], open: [] };
   let start = 0;
   if (lines[0]?.trim() === '---') {
