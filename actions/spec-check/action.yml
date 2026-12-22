@@ -1,0 +1,60 @@
+# Checks that each unit's SPEC.md and its acceptance tests say the same thing,
+# so a requirement nobody tests, or a test nobody asked for, fails the pull
+# request that made it. A unit is a folder with a SPEC.md: the spec, a public
+# contract and acceptance/ are kept, and the code can be rebuilt from them.
+# That holds only while the spec and the tests agree, which is what this checks.
+#
+# WHAT FAILS, each an annotation on the line it is about:
+#   - front matter that is missing, or has no id, no owner, or a risk other
+#     than critical, standard and low;
+#   - two units with one id, or a depends_on that names no unit;
+#   - a requirement without an ID, or an ID written twice in the repository;
+#   - a critical or standard unit with no requirement;
+#   - a requirement no acceptance test names;
+#   - an acceptance test that names no requirement, or one its spec lacks;
+#   - a line that starts with OPEN:, a question still waiting for an answer;
+#   - a unit.json that is not JSON, or is another unit's.
+#
+# IT READS TEXT, NOT CODE, so it works for tests in any language. A test names a
+# requirement by holding its ID (`PWR-2`), and a line that is a comment, or that
+# skips its test, does not count. Whether the test proves the requirement is
+# for a reviewer and for mutation testing to say.
+#
+# A repository with no SPEC.md passes, so this can be on from the first day.
+#
+# CALLER'S JOB: check out first. Node 20 or later on PATH; nothing is installed,
+# and the script uses only Node's standard library.
+name: Check specs against their tests
+description: "Check each unit's SPEC.md against its acceptance tests: requirements no test names, tests that name none, repeated IDs, open questions, and front matter."
+
+inputs:
+  path:
+    description: The directory to search for SPEC.md files, relative to the repository root.
+    required: false
+    default: '.'
+  ignore:
+    description: >
+      Directories to leave out, relative to the repository root, separated by
+      spaces or lines (`templates examples/old`). Hidden directories,
+      node_modules and build output are always left out.
+    required: false
+    default: ''
+  mode:
+    description: >
+      `error` fails the step on a problem. `report` turns every problem into a
+      warning, for a repository that is still writing its specs.
+    required: false
+    default: error
+
+runs:
+  using: composite
+  steps:
+    # The inputs reach the script through the environment, never through
+    # interpolation into the script: a path is text, not shell.
+    - name: Check the specs
+      shell: bash
+      env:
+        SPEC_PATH: ${{ inputs.path }}
+        IGNORE: ${{ inputs.ignore }}
+        MODE: ${{ inputs.mode }}
+      run: node "${GITHUB_ACTION_PATH}/check.mjs"
