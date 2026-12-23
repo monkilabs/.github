@@ -26,6 +26,13 @@ function outputs(text) {
   return result;
 }
 
+describe('build-web-image: Set up Docker Buildx', () => {
+  it('leaves the builder to a runner that is thrown away, and removes it from one that is not', () => {
+    const buildx = action.runs.steps.find((s) => s.name === 'Set up Docker Buildx');
+    assert.equal(buildx.with.cleanup, "${{ runner.environment != 'github-hosted' }}");
+  });
+});
+
 describe('build-web-image: Derive the layer-cache ref', () => {
   const step = findStep(action, 'Derive the layer-cache ref');
   const derive = (scope, shared = 'staging') =>
