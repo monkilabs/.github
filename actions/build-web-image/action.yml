@@ -90,6 +90,11 @@ runs:
   steps:
     - name: Set up Docker Buildx
       uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      with:
+        # At the end of the job Buildx removes its builder, which takes from 3
+        # to 40 s after a real build. A GitHub-hosted runner is thrown away
+        # with the builder on it, so only a self-hosted one needs that.
+        cleanup: ${{ runner.environment != 'github-hosted' }}
 
     - name: Log in to GHCR
       uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
