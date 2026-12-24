@@ -27,6 +27,7 @@ repository root: neither has a working-directory input.
 | [`convex-local-backend`](#convex-local-backend) | composite action | Starts a throwaway Convex backend in the job, pushes the functions to it, and exposes its URL and admin key |
 | [`e2e-gate`](#e2e-gate) | composite action | Decides which Nx e2e projects a change affects before setup, and fails when a chosen one ran no test |
 | [`pin-check.yml`](#pin-checkyml) | reusable workflow | Fails when an action is not pinned to a commit SHA with a version comment |
+| [`pr-title`](#pr-title) | composite action | Fails a pull request whose title or commit subjects have no conventional-commit type |
 | [`docker-check.yml`](#docker-checkyml) | reusable workflow | Builds a Dockerfile on a pull request, pushing nothing |
 | [`i18n-check.yml`](#i18n-checkyml) | reusable workflow and composite action | Checks next-intl JSON catalogs against the source locale: keys, empty messages, ICU syntax and arguments |
 | [`build-web-image`](#build-web-image) | composite action | Builds a web image natively, pushes it to GHCR by digest and signs the digest with keyless cosign |
@@ -455,6 +456,49 @@ jobs:
       # Also accept a pin of this repository by the pull request that added
       # it, until it has release tags: `# monkilabs/.github#7`.
       comment-pattern: 'v[0-9]+\.[0-9]+\.[0-9]+|monkilabs/\.github#[0-9]+'
+```
+
+## pr-title
+
+`actions/pr-title`. Fails a pull request whose title does not start with a
+conventional-commit type (`feat: …`, `fix(auth): …`, `refactor!: …`). Release
+tooling reads those types to pick a version, so a merge titled "Add gift cards"
+cuts a patch where a minor was due.
+
+It checks every commit subject too, because a rebase merge or a merge commit
+puts them all on the default branch. Where squash is the only way to merge and
+the title is the squash subject, turn that off.
+
+Inputs:
+
+| Input | Default | Meaning |
+| --- | --- | --- |
+| `types` | the usual ten | The accepted types, separated by spaces: feat, fix, docs, chore, refactor, perf, test, ci, build and revert. |
+| `check-commits` | `true` | Check the commit subjects too, the first 100. |
+
+Secrets: none. Permissions: `pull-requests: read`, to list the commits. No
+checkout. Give it a workflow of its own: it has to run again when a title is
+edited, and on every pull request, documents included.
+
+```yaml
+name: PR title
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, edited, reopened, synchronize, ready_for_review]
+concurrency:
+  group: pr-title-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+permissions:
+  pull-requests: read
+jobs:
+  title:
+    if: github.event.pull_request.draft == false
+    name: Conventional title
+    runs-on: ubuntu-slim
+    timeout-minutes: 5
+    steps:
+      - uses: monkilabs/.github/actions/pr-title@<sha> # v1.4.0
 ```
 
 ## docker-check.yml
