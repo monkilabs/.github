@@ -1,0 +1,166 @@
+# Reusable mutation score, report only: on a pull request for the units it
+# changed, on a schedule for every unit. Built on actions/mutation-score, whose
+# header says what is measured, what fails and what does not.
+#
+# WHAT IT COSTS. Mutation testing runs the tests once per mistake it plants. In
+# the first pilot a full run over 18 units planted 1,000 and took half an hour
+# on two cores. At that size a nightly full run costs about $5 a month, so one
+# run about 17 cents, and a weekly one under $1 a month. Hence the advice:
+# changed units on a pull request, everything once a week, not every night.
+#
+# NO UNIT, NO COST. The units are chosen right after the checkout, with the
+# runner's own Node. When there is none, the job says so and ends before it
+# installs anything, so a repository can call this before it has its first unit.
+#
+# THE CALLER INSTALLS AND CONFIGURES THE TOOL, as a dependency in
+# package-lock.json. The command decides which tests run: with the acceptance
+# tests alone the score says how well the spec is tested, which is what a unit
+# that may be rebuilt needs to know.
+#
+# CONCURRENCY AND DRAFTS ARE THE CALLER'S. One group per pull request with
+# `cancel-in-progress: true`, or every push pays for a run nobody reads.
+#
+# npm only: it runs `npm ci`. A job with another setup uses the action directly.
+#
+# NEW BEHAVIOUR ARRIVES AS INPUTS THAT ARE OFF BY DEFAULT.
+#
+# The check is named "<caller's job name> / Mutation score".
+name: Mutation score (reusable)
+
+on:
+  workflow_call:
+    inputs:
+      command:
+        description: "The mutation command. It mutates the files in $MUTATE (comma-separated patterns) or $MUTATE_FILES (a file, one path per line) and writes a JSON report, such as 'npx stryker run --mutate \"$MUTATE\" --reporters json'."
+        required: true
+        type: string
+      report-path:
+        description: "The JSON report or reports the command writes, separated by spaces or lines."
+        required: false
+        type: string
+        default: reports/mutation/mutation.json
+      path:
+        description: "The directory to search for units, relative to the repository root."
+        required: false
+        type: string
+        default: '.'
+      ignore:
+        description: "Directories to leave out, relative to the repository root, separated by spaces or lines."
+        required: false
+        type: string
+        default: ''
+      extensions:
+        description: "The file extensions the tool can mutate, separated by spaces."
+        required: false
+        type: string
+        default: js cjs mjs jsx ts cts mts tsx vue svelte
+      exclude:
+        description: "Regular expressions, one per line, for files in a unit that are not code to mutate."
+        required: false
+        type: string
+        default: |
+          (^|/)__(tests|mocks)__/
+          \.(test|spec|stories)\.[^./]+$
+          \.d\.[cm]?ts$
+      manifest:
+        description: "The project's manifest, for mutation_floor. It may be missing."
+        required: false
+        type: string
+        default: manifest.yaml
+      runner:
+        description: "Runner label. ARM costs less than x64 for the same cores."
+        required: false
+        type: string
+        default: ubuntu-24.04-arm
+      timeout-minutes:
+        description: "The job's time limit. A run that reaches it fails and reports nothing, so leave room, and raise it on purpose."
+        required: false
+        type: number
+        default: 60
+      node-version:
+        description: "A Node version spec, such as '24'. Wins over node-version-file."
+        required: false
+        type: string
+        default: ''
+      node-version-file:
+        description: "The file that names the Node version, read when node-version is empty."
+        required: false
+        type: string
+        default: .nvmrc
+      env:
+        description: "Extra environment for the command, one NAME=value per line, such as NODE_OPTIONS. Not for secrets: the value is part of the caller's workflow file."
+        required: false
+        type: string
+        default: ''
+
+permissions:
+  contents: read
+
+jobs:
+  mutation:
+    name: Mutation score
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: ${{ inputs.timeout-minutes }}
+    steps:
+      # Two commits deep: a pull request's merge commit and its parents, which
+      # is what tells the change from the rest. The caller's command runs the
+      # change's own code, so no token stays behind for it.
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+
+      - name: Choose the units
+        id: units
+        uses: monkilabs/.github/actions/mutation-score@41a0945792d2cb27906b1af6699e007a327b0461 # monkilabs/.github, feat/mutation-score
+        with:
+          stage: select
+          path: ${{ inputs.path }}
+          ignore: ${{ inputs.ignore }}
+          extensions: ${{ inputs.extensions }}
+          exclude: ${{ inputs.exclude }}
+          manifest: ${{ inputs.manifest }}
+
+      # One of the two versions, never both: setup-node warns when both are set.
+      - name: Setup Node.js
+        if: steps.units.outputs.run == 'true'
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ inputs.node-version }}
+          node-version-file: ${{ inputs.node-version == '' && inputs.node-version-file || '' }}
+          cache: npm
+
+      - name: Install dependencies
+        if: steps.units.outputs.run == 'true'
+        shell: bash
+        run: npm ci
+
+      # Each line is checked before it reaches GITHUB_ENV, so a stray line
+      # cannot open a multi-line value (NAME<<DELIMITER) that swallows the rest.
+      - name: Add the caller's environment
+        if: steps.units.outputs.run == 'true' && inputs.env != ''
+        shell: bash
+        env:
+          EXTRA_ENV: ${{ inputs.env }}
+        run: |
+          n=0
+          while IFS= read -r line || [ -n "$line" ]; do
+            n=$((n + 1))
+            if [ -z "${line//[[:space:]]/}" ]; then continue; fi
+            if [[ ! $line =~ ^[A-Za-z_][A-Za-z0-9_]*= ]]; then
+              echo "::error::Line $n of the env input is not NAME=value."
+              exit 1
+            fi
+            printf '%s\n' "$line" >> "$GITHUB_ENV"
+            echo "Set ${line%%=*}"
+          done <<< "$EXTRA_ENV"
+
+      - name: Mutate the units and report
+        if: steps.units.outputs.run == 'true'
+        uses: monkilabs/.github/actions/mutation-score@41a0945792d2cb27906b1af6699e007a327b0461 # monkilabs/.github, feat/mutation-score
+        with:
+          stage: run
+          plan: ${{ steps.units.outputs.plan }}
+          command: ${{ inputs.command }}
+          report-path: ${{ inputs.report-path }}

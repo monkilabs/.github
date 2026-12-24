@@ -36,6 +36,7 @@ repository root: neither has a working-directory input.
 | [`smoke-check`](#smoke-check) | composite action | Probes a deployed web app and its Convex backend, and fails naming every problem |
 | `notify-webhook` | composite action | Posts a message to a webhook; see the header of `actions/notify-webhook/action.yml` |
 | `secret-scan.yml` | reusable workflow | Scans commits for secrets; see the header of `.github/workflows/secret-scan.yml` |
+| [`mutation-score.yml`](#mutation-scoreyml) | reusable workflow and composite action | Report only: how many small mistakes in a unit's code its tests would notice, for the units a pull request changed or for all |
 | [`coverage-ratchet`](#coverage-ratchet) | composite action | Checks each project's coverage against a committed baseline file, or raises the baseline and pushes it |
 | [`coverage-ratchet.yml`](#coverage-ratchetyml) | reusable workflow | After a merge, measures every project and pushes the raised coverage baseline |
 | [`spec-check`](#spec-check) | composite action | Checks each unit's `SPEC.md` against its acceptance tests: requirements no test names, tests that name none, open questions |
@@ -864,6 +865,104 @@ Outputs: none. Secrets: none. Permissions: none beyond the job's.
           convex-url: ${{ vars.NEXT_PUBLIC_CONVEX_URL }}
           convex-query: health:ping
 ```
+
+## mutation-score.yml
+
+`.github/workflows/mutation-score.yml`, built on `actions/mutation-score`. One
+job, `Mutation score`. A mutation tool plants small mistakes in the code and
+counts how many the tests notice. This runs yours on the units that need it, and
+writes each unit's score to the job summary, beside the floor for its risk, with
+the mistakes nobody noticed. A unit is a folder with a `SPEC.md`.
+
+**No score fails the check.** It reports, and people decide.
+
+On a pull request it takes the units whose code or acceptance tests changed. On
+any other event, such as a weekly schedule, it takes every unit. The units are
+chosen right after the checkout. When there is none, the job says so and ends
+before it installs anything, so you can call it before you have a unit.
+
+**You install and configure the tool**, as a dependency in `package-lock.json`.
+StrykerJS is the expected one. Any tool works that writes the
+[mutation-testing report schema](https://github.com/stryker-mutator/mutation-testing-elements)
+as JSON. The command gets the files to mutate in two forms:
+
+- `$MUTATE`: patterns in one comma-separated list, for Stryker's `--mutate`.
+  Put it in quotes.
+- `$MUTATE_FILES`: a file with one path per line, for other tools, and for more
+  files than one variable holds.
+
+A unit's code is everything in its folder but `SPEC.md`, `contract.*`,
+`unit.json` and `acceptance/`, less what `extensions` and `exclude` leave out.
+Your configuration decides which tests run. With the acceptance tests alone, the
+score says how well the spec is tested.
+
+The floors come from `mutation_floor` in `manifest.yaml`, such as
+`{ critical: 80, standard: 60 }`. Those two numbers are also what applies where
+the file says nothing. Low-risk units have no floor.
+
+**What does fail** is a run that measured less than it seems to:
+
+- the command wrote no report, or one it stopped in the middle of;
+- it failed before it had a result for every unit;
+- the report holds mutants, but none in these units.
+
+A unit with nothing to mutate, such as one that holds only types, gets a warning.
+So does a command that fails after it measured every unit, as Stryker does at a
+`break` threshold.
+
+**Cost.** In the first pilot, a full run over 18 units planted 1,000 mistakes and
+took half an hour. At that size, running it every night costs about $5 a month,
+so one run costs about 17 cents, and a weekly run stays under $1 a month.
+
+Inputs:
+
+| Input | Default | Meaning |
+| --- | --- | --- |
+| `command` | required | Mutates the files in `$MUTATE` or `$MUTATE_FILES`, and writes the JSON report. |
+| `report-path` | `reports/mutation/mutation.json` | The report, or several separated by spaces or lines. Each is deleted before the run. |
+| `path` | `.` | The directory to search for units. |
+| `ignore` | empty | Directories to leave out, as in [`spec-check`](#spec-check). |
+| `extensions` | `js cjs mjs jsx ts cts mts tsx vue svelte` | The file extensions the tool can mutate. |
+| `exclude` | tests, stories, type declarations | Regular expressions, one per line, for files in a unit that are not code to mutate. |
+| `manifest` | `manifest.yaml` | The file with `mutation_floor`. It may be missing. |
+| `runner` | `ubuntu-24.04-arm` | Runner label. |
+| `timeout-minutes` | `60` | The job's time limit. A run that reaches it fails and reports nothing. |
+| `node-version` | empty | A Node version spec, such as `24`. Wins over `node-version-file`. |
+| `node-version-file` | `.nvmrc` | The file that names the Node version. |
+| `env` | empty | Extra environment for the command, one `NAME=value` per line. Not for secrets. |
+
+Outputs: none. Secrets: none. Permissions: `contents: read`. npm only: it runs
+`npm ci`. The check is named `<your job's name> / Mutation score`.
+
+```yaml
+name: Mutation score
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+  schedule:
+    - cron: '23 3 * * 1'
+  workflow_dispatch:
+
+concurrency:
+  group: mutation-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  mutation:
+    name: Mutation
+    if: github.event.pull_request.draft != true
+    uses: monkilabs/.github/.github/workflows/mutation-score.yml@<sha> # v1.4.0
+    with:
+      command: npx stryker run --mutate "$MUTATE" --reporters json
+```
+
+A job with a setup of its own uses the action directly, once with
+`stage: select` before the setup and once with `stage: run` after it; the header
+of `actions/mutation-score/action.yml` says how.
 
 ## coverage-ratchet
 
