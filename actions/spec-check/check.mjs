@@ -18,9 +18,9 @@ const ID_AT_START = new RegExp(`^(${ID.source})(?![\\w-])\\s*(.*)$`);
 const REQUIREMENT_SECTIONS = new Set(['requirements', 'always true']);
 
 /** Test files by the names the common runners look for; anything else in acceptance/ is a helper. */
-const TEST_FILE = /(?:\.(?:test|spec)\.[^.]+|_(?:test|spec)\.[^.]+|Tests?\.[^.]+)$|^test_.+\.[^.]+$/;
-const COMMENT_LINE = /^\s*(?:\/\/|\/\*|\*|#|--|<!--)/;
-const SKIPPED_TEST = /\.(?:skip|todo|fixme)\b|\b(?:xit|xtest|xdescribe)\s*\(|@(?:Disabled|Ignore)\b|\bmark\.(?:skip|xfail)\b/;
+export const TEST_FILE = /(?:\.(?:test|spec)\.[^.]+|_(?:test|spec)\.[^.]+|Tests?\.[^.]+)$|^test_.+\.[^.]+$/;
+export const COMMENT_LINE = /^\s*(?:\/\/|\/\*|\*|#|--|<!--)/;
+export const SKIPPED_TEST = /\.(?:skip|todo|fixme)\b|\b(?:xit|xtest|xdescribe)\s*\(|@(?:Disabled|Ignore)\b|\bmark\.(?:skip|xfail)\b/;
 
 const words = (value) => (value ?? '').split(/[\s,]+/).filter(Boolean);
 

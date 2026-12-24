@@ -39,6 +39,8 @@ repository root: neither has a working-directory input.
 | [`coverage-ratchet`](#coverage-ratchet) | composite action | Checks each project's coverage against a committed baseline file, or raises the baseline and pushes it |
 | [`coverage-ratchet.yml`](#coverage-ratchetyml) | reusable workflow | After a merge, measures every project and pushes the raised coverage baseline |
 | [`spec-check`](#spec-check) | composite action | Checks each unit's `SPEC.md` against its acceptance tests: requirements no test names, tests that name none, open questions |
+| [`unit-record`](#unit-record) | composite action | Fills in each unit's `unit.json` after a merge, or fails a pull request on a blank record or on one session writing both code and acceptance tests |
+| [`unit-record.yml`](#unit-recordyml) | reusable workflow | After a merge, records who built the changed units and pushes the records |
 
 ## nx-ci.yml
 
@@ -1191,6 +1193,161 @@ To run it on your machine, from the repository root:
 ```sh
 node <a clone of monkilabs/.github>/actions/spec-check/check.mjs
 ```
+
+## unit-record
+
+`actions/unit-record`. Keeps the record of who built each unit. A unit is a
+folder with a `SPEC.md`; its `unit.json` says which spec the code was built
+from, by which model and tool and when, and who wrote the acceptance tests.
+That record decides which unit is rebuilt next, so a blank one does harm: it
+looks like a record.
+
+The action has three modes. `record` fills the records in after a merge, and
+[`unit-record.yml`](#unit-recordyml) runs it. `check` is for pull requests.
+`report` is `check` with warnings instead of failures.
+
+**Who wrote a commit** is what the commit says of itself, in its trailers:
+
+```
+feat: refuse a code after 15 minutes
+
+AI-Model: vendor-a/model-5
+AI-Tool: coding-agent@3.2
+AI-Session: 7d1f0c
+```
+
+- `AI-Model` names the model. Without it, a `Co-Authored-By` line with one of
+  the `ai-addresses` does, and then the commit's author, if the address is one
+  of them. Otherwise a person wrote it.
+- `AI-Session` is any text that is the same in all of a session's commits and
+  in no other session's.
+
+**These are claims by the writer, not proof.** Nothing stops a commit from
+naming the wrong model or no session. The action finds slips, not lies.
+
+A squash merge can drop trailers. So the action asks GitHub which pull request
+brought a commit, and reads that pull request's own commits and their files.
+The merge commit counts only when no pull request brought it.
+
+### Record mode
+
+For every unit whose files changed since its record was written:
+
+| Field | Written |
+| --- | --- |
+| `spec` | The sha256 of `SPEC.md`, whenever it differs |
+| `built.model`, `built.tool`, `built.date` | When the unit's code changed: everything in the folder but `SPEC.md`, `contract.*`, `unit.json` and `acceptance/` |
+| `acceptance_tests_by` | When `acceptance/` changed |
+
+The scores, `generator` and `edited_by_hand` stay as they are. Several writers
+are all named, separated by commas. A tool nobody named is `unknown`. A unit
+that only moved to another folder keeps its record.
+
+A blank record of an older unit is filled from history. Where a commit from
+before this push names no model, the record says `unknown`, not `person`:
+nobody had asked for a name then.
+
+The mode compares each record with the default branch's history, so it also
+catches up on a merge whose own run was cancelled or failed. Running it twice
+changes nothing. With `push`, the records go to the default branch as one
+commit. If the branch moved meanwhile, the records are read again on the new
+tip.
+
+### Check mode
+
+On a pull request, it fails on:
+
+- **A blank record** of a unit that was there before: the job in record mode
+  did not run. What the pull request itself adds may be blank.
+- **One session writing both** the code and the acceptance tests of a critical
+  or standard unit: one commit that touches both, or commits with the same
+  `AI-Session`. The empty test file that a unit generator leaves does not
+  count; anything else in `acceptance/` does.
+- **An exception for rule 8** in `manifest.yaml` that has expired or lacks its
+  `rule`, `owner`, `reason` or `until`. A complete one allows the point above
+  through its last day.
+
+When both changed and a commit names no session, the action **cannot tell**. It
+says so in a warning, counts the unit in the `undecided` output, and neither
+passes nor fails it. Failing would stop every pull request until each tool
+writes the trailer, and somebody who writes tests by hand has no session to
+name. To be stricter, fail a later step when `undecided` is not `0`.
+
+It does not see a session that writes the code in one pull request and the tests
+in the next. The unit's risk and the exceptions are read from the pull request's
+own files, so a lower risk or a new exception is for its reviewer to judge.
+
+Inputs:
+
+| Input | Default | Meaning |
+| --- | --- | --- |
+| `mode` | required | `record`, `check` or `report`. |
+| `path` | `.` | The directory to search for units. |
+| `ignore` | empty | Directories to leave out, as in [`spec-check`](#spec-check). |
+| `ai-addresses` | `noreply@anthropic.com` | Email addresses that belong to AI tools, separated by spaces or lines. |
+| `manifest` | `manifest.yaml` | check, report: the file with the `exceptions`. It may be missing. |
+| `pull-request` | from the event | check, report: the pull request's number. |
+| `before` | from the event | record: the default branch's commit before the push. |
+| `push` | `false` | record: `true` commits the records and pushes them to the default branch. |
+| `commit-message` | `chore: record who built the changed units` | record: that commit's message. |
+| `default-branch` | from the event | Empty, as on a schedule, asks origin. |
+| `github-token` | the job's token | Reads commits and pull requests. |
+
+Outputs: `changed` and `pushed` in record mode, `problems` and `undecided`, both
+counts, in the others. Secrets: none. Permissions: `contents: read` and
+`pull-requests: read`; `contents: write` for `push`. Needs Node 20 or later, and
+in record mode a checkout with `fetch-depth: 0`.
+
+```yaml
+      - name: Check the unit records
+        uses: monkilabs/.github/actions/unit-record@<sha> # v1.4.0
+        with:
+          mode: report   # check, once two weeks of warnings look right
+```
+
+### unit-record.yml
+
+One job, `Record`: checks out the default branch with its history, runs record
+mode, and pushes. Call it before the first unit exists, or its record stays
+blank.
+
+Inputs: `path`, `ignore`, `ai-addresses` and `commit-message`, as in the action;
+`node-version` (`24`), `runner` (`ubuntu-slim`) and `timeout-minutes` (`10`).
+Outputs: `changed` and `pushed`. Secrets: none. Permissions: the calling job
+must grant `contents: write` and `pull-requests: read`; with less, the run fails
+to start. A protected default branch must let GitHub Actions bypass the rule
+that blocks the push; [`coverage-ratchet.yml`](#coverage-ratchetyml) says what
+that opens.
+
+```yaml
+name: Unit records
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: unit-records
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  record:
+    permissions:
+      contents: write
+      pull-requests: read
+    uses: monkilabs/.github/.github/workflows/unit-record.yml@<sha> # v1.4.0
+```
+
+**With `coverage-ratchet.yml` in the same repository**, run this job after it: put
+both in one workflow, and give this one `needs: ratchet` and
+`if: ${{ !cancelled() }}`. The ratchet stops when the default branch moves while
+it measures, because it expects a run for the newer commit. A push by a job
+starts no run, so records pushed in that time would leave the baseline where it
+was.
 
 ## Tests
 
