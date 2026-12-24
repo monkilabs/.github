@@ -1,0 +1,172 @@
+// mode: check and report, on a pull request. Three questions:
+//
+//   1. Did the job in record mode run? A unit that was there before this pull
+//      request and has a blank record says it did not.
+//   2. Did one session write both the code and the acceptance tests of a
+//      critical or standard unit in this pull request (rule 8 of the
+//      manifesto)? One commit that touches both did, and so did two commits
+//      that name the same AI-Session.
+//   3. Is the exception for rule 8 in the manifest, if there is one, complete
+//      and still running? Then it allows 2.
+//
+// WHEN A COMMIT NAMES NO SESSION, the answer to 2 is "cannot tell": two commits
+// without a session may be one writer or two. That is a warning and a count in
+// the summary, never a pass and never a failure. A failure would stop every
+// pull request until every tool writes the trailer, and people who write tests
+// by hand have no session to name. The `undecided` output lets a caller be
+// stricter.
+import { existsSync, readFileSync } from 'node:fs';
+import path from 'node:path';
+import { followMoves, partsChanged, writerOf } from './authorship.mjs';
+import { partsPresent } from './history.mjs';
+import { FIELDS, isBlank, parseRecord, readRecord } from './records.mjs';
+import { ManifestError, readManifestKey } from '../../lib/manifest.mjs';
+import { tidy } from '../../lib/text.mjs';
+import { fileOf } from '../../lib/units.mjs';
+
+const RULE = 8;
+const NEEDED = ['rule', 'owner', 'reason', 'until'];
+
+const isDay = (value) => /^\d{4}-\d{2}-\d{2}$/.test(value) && new Date(`${value}T00:00:00Z`).toJSON()?.slice(0, 10) === value;
+
+/**
+ * The manifest's exception for rule 8: `active` when one is complete and its
+ * last day has not passed, and a problem for each that is not. An entry
+ * without a rule could be this one, so it is a problem too; one for another
+ * rule is another check's.
+ */
+export function readException(text, today) {
+  const problems = [];
+  let entries;
+  try {
+    entries = readManifestKey(text, 'exceptions') ?? [];
+    if (!Array.isArray(entries)) throw new ManifestError('exceptions is not a list.');
+  } catch (error) {
+    if (!(error instanceof ManifestError)) throw error;
+    return { active: null, problems: [`Cannot read the exceptions: ${error.message}`] };
+  }
+  let active = null;
+  for (const entry of entries) {
+    const value = (key) => String(entry?.[key] ?? '').trim();
+    if (value('rule') !== '' && Number(value('rule')) !== RULE) continue;
+    const missing = NEEDED.filter((key) => value(key) === '');
+    const name = value('rule') === '' ? 'An exception' : `The exception for rule ${RULE}`;
+    if (missing.length > 0) problems.push(`${name} has no ${missing.join(' and no ')}. Each one needs ${NEEDED.join(', ')}.`);
+    else if (!isDay(value('until'))) problems.push(`${name} ends on "${tidy(value('until'), 40)}", which is not a date such as 2027-03-31.`);
+    else if (value('until') < today) problems.push(`${name} ended on ${value('until')}. Follow the rule again and delete the entry, or agree on a new date with its owner.`);
+    else active ??= { until: value('until'), owner: tidy(value('owner'), 60) };
+  }
+  return { active, problems };
+}
+
+const short = (commits) => commits.map(({ sha }) => sha.slice(0, 8)).join(', ');
+
+/**
+ * Whether one session wrote both parts of a unit: `both` with the commits that
+ * show it, `apart`, or `unknown` with why it cannot tell.
+ */
+export function judge({ code, tests, complete, unexplained }) {
+  const inOne = code.filter((commit) => tests.includes(commit));
+  if (inOne.length > 0) return { verdict: 'both', how: `One commit wrote both (${short(inOne)})` };
+  for (const commit of code) {
+    const same = tests.filter((other) => other.writer.sessions.some((session) => commit.writer.sessions.includes(session)));
+    if (same.length > 0) return { verdict: 'both', how: `One session wrote both (${short([commit, ...same])})` };
+  }
+  const nameless = [...code, ...tests].filter((commit) => commit.writer.sessions.length === 0);
+  if (nameless.length > 0) return { verdict: 'unknown', how: `These commits name no AI-Session: ${short(nameless)}` };
+  if (!complete) return { verdict: 'unknown', how: 'The pull request is larger than GitHub lists' };
+  if (unexplained) return { verdict: 'unknown', how: `${unexplained} changed only in a merge commit` };
+  return { verdict: 'apart' };
+}
+
+/** A blank record is new, or behind the default branch, or the job never filled it in. */
+async function blankRecords({ cwd, units, api, net, defaultBranch }) {
+  const problems = [];
+  const present = partsPresent(cwd, units);
+  const added = new Set(net.files.filter((f) => f.added).map((f) => f.file));
+  const touched = new Set(net.files.map((f) => f.file));
+  for (const unit of units) {
+    const { file, exists, broken, record } = readRecord(cwd, unit);
+    if (broken) {
+      problems.push({ file, title: 'Unreadable record', text: `${file} is not a JSON object.` });
+      continue;
+    }
+    // A part this pull request brings has had no merge yet, so no record.
+    const parts = Object.keys(FIELDS).filter((part) => present.get(unit).get(part)?.some((f) => !added.has(f)));
+    const blank = parts.flatMap((part) => FIELDS[part]).filter((field) => isBlank(record, field));
+    if (blank.length === 0) continue;
+    if (!touched.has(file)) {
+      // Filled in since this branch, or this run's merge commit, was made; or
+      // not on the default branch at all, below a pull request in a stack.
+      const places = await Promise.all(unit.dirs.map((dir) => api.textOn(defaultBranch, fileOf({ dir }, 'unit.json'))));
+      const there = places.filter((text) => text !== null).map(parseRecord);
+      if (there.some((other) => other && blank.every((field) => !isBlank(other, field)))) continue;
+      if (there.length === 0) {
+        const specs = await Promise.all(unit.dirs.map((dir) => api.textOn(defaultBranch, fileOf({ dir }, 'SPEC.md'))));
+        if (specs.every((text) => text === null)) continue;
+      }
+    }
+    problems.push({
+      file: exists ? file : fileOf(unit, 'SPEC.md'),
+      title: 'Blank unit record',
+      text:
+        `${exists ? `${file} is blank` : `There is no ${file}`} (${blank.join(', ')}), and the unit is older than this pull request: the job that fills it in after a merge did not run.` +
+        ' Look at that job on the default branch, or start it by hand there, then run this check again.',
+    });
+  }
+  return problems;
+}
+
+/** Runs the check. Returns the problems, what it could not tell, and what an exception allowed. */
+export async function checkUnits({ cwd, units, api, pull, manifest, defaultBranch, aiAddresses, today }) {
+  const net = await api.filesOfPull(pull);
+  followMoves(net.files, units);
+  const problems = await blankRecords({ cwd, units, api, net, defaultBranch });
+  const undecided = [];
+  const allowed = [];
+  let apart = 0;
+
+  const manifestFile = path.join(cwd, manifest);
+  const exception = existsSync(manifestFile) ? readException(readFileSync(manifestFile, 'utf8'), today) : { active: null, problems: [] };
+  for (const text of exception.problems) problems.push({ file: manifest, title: `Exception for rule ${RULE}`, text });
+
+  const changed = partsChanged(net.files, units);
+  const candidates = units.filter((unit) => unit.risk !== 'low' && changed.get(unit)?.has('code') && changed.get(unit).has('tests'));
+  if (candidates.length > 0) {
+    const { commits, complete } = await api.commitsOf(pull);
+    let whole = complete && net.complete;
+    const own = [];
+    for (const commit of commits.filter((c) => !c.merge)) {
+      const found = await api.filesOfCommit(commit.sha);
+      whole &&= found.complete;
+      own.push({ sha: commit.sha, writer: writerOf(commit, aiAddresses), files: new Set(found.files.map((f) => f.file)), parts: partsChanged(found.files, units) });
+    }
+    for (const unit of candidates) {
+      const wrote = (part) => own.filter((commit) => commit.parts.get(unit)?.has(part));
+      const entries = ['code', 'tests'].flatMap((part) => changed.get(unit).get(part));
+      const unexplained = entries.find(({ file }) => !own.some((commit) => commit.files.has(file)))?.file;
+      const { verdict, how } = judge({ code: wrote('code'), tests: wrote('tests'), complete: whole, unexplained });
+      const file = fileOf(unit, 'SPEC.md');
+      const name = unit.id ?? unit.dir;
+      if (verdict === 'apart') apart += 1;
+      else if (exception.active) {
+        allowed.push({ file, title: 'Allowed by an exception', text: `${name}: ${how}. The exception for rule ${RULE} allows it until ${exception.active.until} (owner: ${exception.active.owner}).` });
+      } else if (verdict === 'both') {
+        problems.push({
+          file,
+          title: 'One session wrote the code and its tests',
+          text:
+            `${name}: ${how}. Have another session write the acceptance tests, from SPEC.md and the contract alone and in commits of its own,` +
+            ` or record an exception for rule ${RULE} in ${manifest} with ${NEEDED.join(', ')}.`,
+        });
+      } else {
+        undecided.push({
+          file,
+          title: 'Cannot tell who wrote the tests',
+          text: `${name}: ${how}, so nothing shows whether one session wrote both the code and the acceptance tests. End each commit message with "AI-Session: <an id of the session>".`,
+        });
+      }
+    }
+  }
+  return { problems, undecided, allowed, judged: { apart, candidates: candidates.length } };
+}

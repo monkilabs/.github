@@ -1,0 +1,129 @@
+# Keeps the record of who built each unit, and checks on a pull request that it
+# is kept and that the writer did not mark its own work. A unit is a folder with
+# a SPEC.md; its unit.json holds the record: which spec the code was built from,
+# by which model and tool and when, and who wrote the acceptance tests. The
+# record decides which unit is rebuilt next, so a blank one is worse than none:
+# it looks like a record.
+#
+# THREE MODES.
+#   record  On the default branch after each merge. For every unit whose files
+#           changed since its record was written, fills in unit.json: the spec's
+#           sha256, built.model, built.tool and built.date when its code changed,
+#           acceptance_tests_by when acceptance/ changed. Fields it cannot know
+#           (the scores, the generator, edited_by_hand) stay as they are. With
+#           `push`, one commit, pushed to the default branch.
+#   check   On a pull request. Fails on a unit that was there before and has a
+#           blank record (the job above did not run); on a critical or standard
+#           unit whose code and acceptance tests one session wrote; and on an
+#           exception for rule 8 in the manifest that is expired or incomplete.
+#   report  The same checks as warnings, for the weeks in which a team looks at
+#           what a new gate would have stopped.
+#
+# TRAILERS ARE CLAIMS, NOT PROOF. Who wrote a commit is what the commit says:
+#   AI-Model: <model>      the model; else a Co-Authored-By line, or the
+#                          commit's author, with an address from ai-addresses;
+#                          else a person wrote it
+#   AI-Tool: <tool>        the tool, such as a coding agent and its version
+#   AI-Session: <id>       the session, any text that is the same in all of a
+#                          session's commits and in no other's
+# Whoever writes the commit writes them, so this finds slips, not lies.
+#
+# WHERE THEY ARE READ. A squash merge can drop trailers, so the pull request's
+# own commits are read, with their files, through the GitHub API. The merge
+# commit itself counts only when no pull request brought it.
+#
+# WHAT IT DOES NOT SEE. A change made inside a merge commit has no writer here:
+# it is recorded as "unknown", and undecided in a check. A session that writes
+# the code in one pull request and the tests in the next one passes. The risk
+# and the exceptions are read from the pull request's own files, so lowering a
+# risk or adding an exception is for its reviewer to agree with. A record that
+# somebody edits by hand stays until the unit changes again.
+#
+# CALLER'S JOB: check out first, for record with `fetch-depth: 0` and the
+# credentials kept, for check the merge commit (actions/checkout's default on a
+# pull request). Node 20 or later on PATH; nothing is installed, and the scripts
+# use only Node's standard library. unit-record.yml is the record job, ready to
+# call.
+name: Unit record
+description: "Fill in each unit's unit.json after a merge (spec hash, model, tool, date, test writer), or fail a pull request on a blank record or on one session writing both code and acceptance tests."
+
+inputs:
+  mode:
+    description: "`record`, `check`, or `report`, which is check with warnings instead of failures."
+    required: true
+  path:
+    description: The directory to search for units, relative to the repository root.
+    required: false
+    default: '.'
+  ignore:
+    description: Directories to leave out, relative to the repository root, separated by spaces or lines. Hidden directories, node_modules and build output are always left out.
+    required: false
+    default: ''
+  ai-addresses:
+    description: Email addresses that belong to AI tools, separated by spaces or lines. A co-author or author with one of them names the model when the commit has no AI-Model trailer.
+    required: false
+    default: noreply@anthropic.com
+  manifest:
+    description: "check, report: the project's manifest, whose `exceptions` can allow one session to write both for a while. It may be missing."
+    required: false
+    default: manifest.yaml
+  pull-request:
+    description: "check, report: the pull request's number."
+    required: false
+    default: ${{ github.event.pull_request.number }}
+  before:
+    description: "record: the default branch's commit before the push that started the run. What came later and names no model is a person's; what is older is unknown."
+    required: false
+    default: ${{ github.event.before }}
+  push:
+    description: "record: 'true' commits the records and pushes them to the default branch. Needs `contents: write`."
+    required: false
+    default: 'false'
+  commit-message:
+    description: "record: the message of that commit."
+    required: false
+    default: 'chore: record who built the changed units'
+  default-branch:
+    description: The repository's default branch. Empty, as on a schedule, asks origin.
+    required: false
+    default: ${{ github.event.repository.default_branch }}
+  github-token:
+    description: "A token that can read the repository's contents and pull requests."
+    required: false
+    default: ${{ github.token }}
+
+outputs:
+  changed:
+    description: "record: 'true' when a record was written."
+    value: ${{ steps.run.outputs.changed }}
+  pushed:
+    description: "record: 'true' when the records were pushed to the default branch."
+    value: ${{ steps.run.outputs.pushed }}
+  problems:
+    description: "check, report: how many problems were found."
+    value: ${{ steps.run.outputs.problems }}
+  undecided:
+    description: "check, report: how many units had both parts changed by commits that do not say whether one session wrote them."
+    value: ${{ steps.run.outputs.undecided }}
+
+runs:
+  using: composite
+  steps:
+    # The inputs reach the script through the environment, never through
+    # interpolation into the script: a value is text, not shell.
+    - name: Keep the unit records
+      id: run
+      shell: bash
+      env:
+        MODE: ${{ inputs.mode }}
+        UNIT_PATH: ${{ inputs.path }}
+        IGNORE: ${{ inputs.ignore }}
+        AI_ADDRESSES: ${{ inputs.ai-addresses }}
+        MANIFEST: ${{ inputs.manifest }}
+        PULL_REQUEST: ${{ inputs.pull-request }}
+        BEFORE: ${{ inputs.before }}
+        PUSH: ${{ inputs.push }}
+        COMMIT_MESSAGE: ${{ inputs.commit-message }}
+        DEFAULT_BRANCH: ${{ inputs.default-branch }}
+        API_TOKEN: ${{ inputs.github-token }}
+      run: node "${GITHUB_ACTION_PATH}/unit-record.mjs"
