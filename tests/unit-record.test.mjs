@@ -6,7 +6,7 @@ import { chmodSync, existsSync, readFileSync, renameSync, rmSync, symlinkSync, w
 import path from 'node:path';
 import { afterEach, describe, it } from 'node:test';
 import { joinNames, readTrailers, writerOf } from '../actions/unit-record/authorship.mjs';
-import { REPO_ROOT, cleanUp, findStep, readAction, runStep } from './harness.mjs';
+import { REPO_ROOT, cleanUp, findStep, readAction, readWorkflow, runStep } from './harness.mjs';
 import { PERSON, TEST, blank, git, signed, spec, unit, without, world } from './unit-world.mjs';
 
 const open = [];
@@ -514,5 +514,48 @@ describe('unit-record: the action', () => {
     const r = runStep(step, { env: { GITHUB_ACTION_PATH: path.join(REPO_ROOT, 'actions', 'unit-record'), MODE: 'nothing', GITHUB_ACTIONS: 'true' } });
     assert.equal(r.code, 1);
     assert.match(r.out, /^::error title=Unit records::mode must be one of/m);
+  });
+});
+
+describe('unit-record: unit-record.yml', () => {
+  const action = readAction('unit-record');
+  const workflow = readWorkflow('unit-record.yml');
+  const job = workflow.jobs.record;
+  // PyYAML reads the key `on` as the boolean true; yq keeps it.
+  const call = (workflow.on ?? workflow.true).workflow_call;
+  const named = (name) => job.steps.find((s) => s.name === name);
+  const last = named('Fill in the records and push them');
+
+  it('may write contents in its one job only, and has a time limit', () => {
+    assert.deepEqual(Object.keys(workflow.jobs), ['record']);
+    assert.deepEqual(workflow.permissions, { contents: 'read' });
+    assert.deepEqual(job.permissions, { contents: 'write', 'pull-requests': 'read' });
+    assert.equal(job['timeout-minutes'], '${{ inputs.timeout-minutes }}');
+    assert.equal(call.inputs['timeout-minutes'].default, 10);
+  });
+
+  it('checks out the whole history and keeps the credentials, which the push needs', () => {
+    assert.deepEqual(named('Checkout').with, { 'fetch-depth': 0 });
+  });
+
+  it('runs no code of the caller\'s beside the token that can write', () => {
+    assert.deepEqual(job.steps.map((s) => s.name), ['Checkout', 'Setup Node.js', 'Fill in the records and push them']);
+    assert.deepEqual(job.steps.filter((s) => s.run), []);
+    assert.equal(named('Setup Node.js').with['package-manager-cache'], false);
+  });
+
+  it('pins every action by commit SHA, this repository\'s own by one', () => {
+    for (const s of job.steps) assert.match(s.uses, /^[\w.-]+\/[\w./-]+@[0-9a-f]{40}$/, s.uses);
+    assert.match(last.uses, /^monkilabs\/\.github\/actions\/unit-record@/);
+  });
+
+  it('records and pushes, with the action\'s own defaults', () => {
+    const passed = ['path', 'ignore', 'ai-addresses', 'commit-message'];
+    assert.deepEqual(last.with, { mode: 'record', push: 'true', ...Object.fromEntries(passed.map((input) => [input, `\${{ inputs.${input} }}`])) });
+    for (const input of passed) assert.equal(call.inputs[input].default, action.inputs[input].default, input);
+    for (const name of ['changed', 'pushed']) {
+      assert.equal(call.outputs[name].value, `\${{ jobs.record.outputs.${name} }}`);
+      assert.equal(job.outputs[name], `\${{ steps.${last.id}.outputs.${name} }}`);
+    }
   });
 });

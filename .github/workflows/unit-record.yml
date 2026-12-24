@@ -1,0 +1,125 @@
+# Reusable unit record job: on the default branch, after each merge, fill in the
+# unit.json of every unit whose files changed (the spec's hash, the model, the
+# tool, the date, who wrote the acceptance tests) and push the result to the
+# default branch. Built on actions/unit-record, whose header says what is
+# written, where it is read from, and that a commit's word is a claim.
+#
+# WHY AFTER THE MERGE. A pull request that wrote its own record would vouch for
+# itself. And while it is open, neither its last commit nor its last writer is
+# known. On the pull request, the action's check mode only looks.
+#
+# FULL HISTORY. The action compares each record with the commits that changed
+# its unit, so it needs them all, and refuses a shallow checkout. That is also
+# what lets the next run catch up when one was cancelled or failed.
+#
+# CALL IT BEFORE THE FIRST UNIT EXISTS. Without a unit it ends in seconds, and
+# the first unit then gets its record on its own merge.
+#
+# THE CALLER GRANTS `contents: write` and `pull-requests: read` on the calling
+# job; this job asks for both, and a run whose caller granted less fails to
+# start. A protected default branch must let GitHub Actions bypass the rule that
+# blocks the push. coverage-ratchet.yml's header says what that opens: grant it
+# only if everyone who can push a branch may change the default branch without
+# review.
+#
+# CONCURRENCY IS THE CALLER'S: one group for the calling workflow, with
+# `cancel-in-progress: false`. Two runs would race on the push. A cancelled run
+# loses nothing, but the next one may be days away.
+#
+# WITH coverage-ratchet.yml, call this one after it, in one workflow, with
+# `needs`. The ratchet stops when the default branch moves while it measures,
+# and leaves the baseline to the newer commit's run. A push by a job's own token
+# starts no run, so there would be none.
+#
+# NEW BEHAVIOUR ARRIVES AS INPUTS THAT ARE OFF BY DEFAULT.
+#
+# The check is named "<caller's job name> / Record".
+name: Unit record (reusable)
+
+on:
+  workflow_call:
+    inputs:
+      path:
+        description: "The directory to search for units, relative to the repository root."
+        required: false
+        type: string
+        default: '.'
+      ignore:
+        description: "Directories to leave out, relative to the repository root, separated by spaces or lines."
+        required: false
+        type: string
+        default: ''
+      ai-addresses:
+        description: "Email addresses that belong to AI tools, separated by spaces or lines. A co-author or author with one of them names the model when the commit has no AI-Model trailer."
+        required: false
+        type: string
+        default: noreply@anthropic.com
+      commit-message:
+        description: "The message of the commit that writes the records."
+        required: false
+        type: string
+        default: 'chore: record who built the changed units'
+      node-version:
+        description: "A Node version spec, 20 or later. The action installs nothing, so this need not be the project's own version."
+        required: false
+        type: string
+        default: '24'
+      runner:
+        description: "Runner label. The job reads history and writes small files, so the smallest runner will do."
+        required: false
+        type: string
+        default: ubuntu-slim
+      timeout-minutes:
+        description: "The job's time limit."
+        required: false
+        type: number
+        default: 10
+    outputs:
+      changed:
+        description: "'true' when the run wrote a record."
+        value: ${{ jobs.record.outputs.changed }}
+      pushed:
+        description: "'true' when the run pushed the records."
+        value: ${{ jobs.record.outputs.pushed }}
+
+permissions:
+  contents: read
+
+jobs:
+  record:
+    name: Record
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: ${{ inputs.timeout-minutes }}
+    # The write is for one commit that holds nothing but unit.json files. The
+    # read is for the commits of the pull request that brought each change.
+    permissions:
+      contents: write
+      pull-requests: read
+    outputs:
+      changed: ${{ steps.record.outputs.changed }}
+      pushed: ${{ steps.record.outputs.pushed }}
+    steps:
+      # The token stays in .git/config: the push needs it. No code of the
+      # caller's runs in this job.
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      # No package manager cache: nothing is installed.
+      - name: Setup Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ inputs.node-version }}
+          package-manager-cache: false
+
+      - name: Fill in the records and push them
+        id: record
+        uses: monkilabs/.github/actions/unit-record@1d4ca4feeb09e180c12bc41b7bea5d4849d88e94 # monkilabs/.github, feat/unit-records
+        with:
+          mode: record
+          path: ${{ inputs.path }}
+          ignore: ${{ inputs.ignore }}
+          ai-addresses: ${{ inputs.ai-addresses }}
+          push: 'true'
+          commit-message: ${{ inputs.commit-message }}
