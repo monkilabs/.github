@@ -1,0 +1,121 @@
+# Measures how many small mistakes in a unit's code its tests would notice: the
+# mutation score, per unit, beside the floor for the unit's risk. A unit is a
+# folder with a SPEC.md. Report only: no score fails anything.
+#
+# TWO STAGES, one call each.
+#   select  Before any setup; needs git and the runner's Node. On a pull request,
+#           the units whose code or acceptance tests changed; else every unit.
+#           `run` is false when there is none, so the job can stop there: a
+#           repository without units pays for a checkout.
+#   run     After the dependencies are installed. Runs your mutation command on
+#           those units' code, reads its report, and writes each unit's score,
+#           its floor and its surviving mutants to the job summary.
+#
+# THE TOOL IS YOURS. Install and configure it as a dependency; StrykerJS is the
+# expected one, and any tool that writes the mutation-testing report schema
+# as JSON works. The command gets the files to mutate in two forms:
+#   $MUTATE        one comma-separated list of patterns, for Stryker's --mutate
+#   $MUTATE_FILES  a file with one path per line, for anything else
+# A unit's code is everything in its folder but SPEC.md, contract.*, unit.json
+# and acceptance/, less what `extensions` and `exclude` leave out.
+#
+# WHAT FAILS. Only a run that measured less than it seems to: no report at
+# report-path, a report cut short, a command that failed before it had a result
+# for each unit, or a report about other files. A report-only check that
+# measured nothing must say so, or its green mark reads as good news. A
+# unit whose code has nothing to mutate (types only) is a warning.
+#
+# A command that fails after it measured every unit passes with a warning: that
+# is what a tool does at a threshold of its own.
+#
+# THE FLOORS come from mutation_floor in the manifest: 80 for critical units and
+# 60 for standard ones where it says nothing, none for low.
+#
+# CALLER'S JOB: check out first, on a pull request the merge commit
+# (actions/checkout's default) with `fetch-depth: 2`. Node 20 or later.
+# mutation-score.yml is the whole job, ready to call.
+name: Mutation score
+description: "Run the caller's mutation command on the units a change touches, and report each unit's score beside its floor. Report only."
+
+inputs:
+  stage:
+    description: '`select` or `run`.'
+    required: true
+  scope:
+    description: "select: `changed`, the units a pull request changed, or `all`."
+    required: false
+    default: ${{ github.event_name == 'pull_request' && 'changed' || 'all' }}
+  path:
+    description: 'select: the directory to search for units, relative to the repository root.'
+    required: false
+    default: '.'
+  ignore:
+    description: 'select: directories to leave out, relative to the repository root, separated by spaces or lines. Hidden directories, node_modules and build output are always left out.'
+    required: false
+    default: ''
+  extensions:
+    description: 'select: the file extensions the tool can mutate, separated by spaces.'
+    required: false
+    default: js cjs mjs jsx ts cts mts tsx vue svelte
+  exclude:
+    description: 'select: regular expressions, one per line, for files in a unit that are not code to mutate. The default names unit tests, stories and type declarations.'
+    required: false
+    default: |
+      (^|/)__(tests|mocks)__/
+      \.(test|spec|stories)\.[^./]+$
+      \.d\.[cm]?ts$
+  manifest:
+    description: "select: the project's manifest, for `mutation_floor`. It may be missing."
+    required: false
+    default: manifest.yaml
+  plan:
+    description: "run: the select stage's plan output."
+    required: false
+    default: ''
+  command:
+    description: "run: the mutation command, such as `npx stryker run --mutate \"$MUTATE\" --reporters json`."
+    required: false
+    default: ''
+  report-path:
+    description: "run: the JSON report or reports the command writes, separated by spaces or lines. Each is deleted before the run. The default is StrykerJS's."
+    required: false
+    default: reports/mutation/mutation.json
+
+outputs:
+  run:
+    description: "select: 'true' when there is a unit to measure."
+    value: ${{ steps.stage.outputs.run }}
+  units:
+    description: 'select: how many units there are to measure.'
+    value: ${{ steps.stage.outputs.units }}
+  plan:
+    description: 'select: the file that holds the choice, for the run stage.'
+    value: ${{ steps.stage.outputs.plan }}
+  measured:
+    description: 'run: how many units got a score.'
+    value: ${{ steps.stage.outputs.measured }}
+  below:
+    description: 'run: how many scored below their floor.'
+    value: ${{ steps.stage.outputs.below }}
+
+runs:
+  using: composite
+  steps:
+    # The inputs reach the script through the environment, never through
+    # interpolation into the script. The command is the caller's own code, from
+    # its workflow file; the script hands it to bash as it is.
+    - name: Measure the mutation score
+      id: stage
+      shell: bash
+      env:
+        STAGE: ${{ inputs.stage }}
+        SCOPE: ${{ inputs.scope }}
+        UNIT_PATH: ${{ inputs.path }}
+        IGNORE: ${{ inputs.ignore }}
+        EXTENSIONS: ${{ inputs.extensions }}
+        EXCLUDE: ${{ inputs.exclude }}
+        MANIFEST: ${{ inputs.manifest }}
+        PLAN: ${{ inputs.plan }}
+        COMMAND: ${{ inputs.command }}
+        REPORT_PATHS: ${{ inputs.report-path }}
+      run: node "${GITHUB_ACTION_PATH}/mutation-score.mjs"
