@@ -1,0 +1,68 @@
+# Fails a pull request whose title, or whose commit subjects, do not start with
+# a conventional-commit type (`feat: …`, `fix(auth): …`, `refactor!: …`).
+#
+# WHY. Release tooling picks the next version from the subjects on the default
+# branch: `feat` is a minor release, `!` a major one, the rest a patch. A merge
+# titled "Add gift cards" cuts a patch where a minor was due, and says nothing.
+#
+# WHICH SUBJECTS LAND depends on how the repository merges. A squash merge lands
+# the title. A rebase merge or a merge commit lands every commit's subject. So
+# both are checked by default; a repository that only squashes, with the title
+# as the squash subject, sets `check-commits: 'false'`.
+#
+# Merge commits are left out: the one GitHub's "Update branch" writes is not a
+# change. One page of the API is read, so the first 100 commits, and a notice
+# says when there are more.
+#
+# The title and the subjects are untrusted text. They reach the script through
+# the environment, never through interpolation into the script.
+#
+# CALLER'S JOB: run on `pull_request`, with `edited` among its types so that a
+# corrected title checks again, and grant `pull-requests: read` when commits are
+# checked. No checkout is needed. The README has the workflow to copy.
+name: Check the pull request title
+description: "Fail a pull request whose title or commit subjects do not start with a conventional-commit type."
+
+inputs:
+  types:
+    description: >
+      The accepted types, separated by spaces. Empty: feat, fix, docs, chore,
+      refactor, perf, test, ci, build and revert.
+    required: false
+    default: ''
+  check-commits:
+    description: "'true' checks every commit subject too. Turn it off only where squash is the one way to merge."
+    required: false
+    default: 'true'
+
+runs:
+  using: composite
+  steps:
+    - name: Check the title and the commit subjects
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+        PR_NUMBER: ${{ github.event.pull_request.number }}
+        PR_TITLE: ${{ github.event.pull_request.title }}
+        PR_COMMITS: ${{ github.event.pull_request.commits }}
+        TYPES: ${{ inputs.types }}
+        CHECK_COMMITS: ${{ inputs.check-commits }}
+      run: |
+        if [ -z "$PR_NUMBER" ]; then
+          echo "::error::This check reads a pull request, and this run has none. Call it on pull_request."
+          exit 1
+        fi
+        case "$CHECK_COMMITS" in
+          true)
+            # On its own line: `export X="$(…)"` would hide a failed call.
+            PR_COMMIT_SUBJECTS="$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}/commits?per_page=100" \
+              --jq '.[] | select((.parents | length) < 2) | .commit.message | split("\n")[0]')"
+            export PR_COMMIT_SUBJECTS
+            ;;
+          false) ;;
+          *)
+            echo "::error::check-commits must be 'true' or 'false', got '${CHECK_COMMITS}'."
+            exit 1
+            ;;
+        esac
+        node "${GITHUB_ACTION_PATH}/check.mjs"

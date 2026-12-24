@@ -1,0 +1,99 @@
+// pr-title. The script's rules are tested directly, and the action's step runs
+// for real with a fake `gh` that answers with the commit subjects set for it.
+import assert from 'node:assert/strict';
+import { afterEach, describe, it } from 'node:test';
+import { symlinkSync } from 'node:fs';
+import path from 'node:path';
+import { REPO_ROOT, cleanUp, findStep, readAction, runStep, scratchDir } from './harness.mjs';
+import { DEFAULT_TYPES, findProblems, main, readTypes } from '../actions/pr-title/check.mjs';
+
+afterEach(cleanUp);
+
+const problemsOf = (title, subjects = []) => findProblems({ title, subjects, types: DEFAULT_TYPES });
+
+describe('pr-title: what counts as conventional', () => {
+  for (const title of ['feat: gift cards', 'fix(auth): sign in works', 'refactor(api)!: one table', 'chore!: drop Node 20', 'fix(ABC-123): a title']) {
+    it(`accepts "${title}"`, () => assert.deepEqual(problemsOf(title), []));
+  }
+
+  for (const title of ['Add gift cards', 'feature: gift cards', 'Feat: gift cards', 'feat:gift cards', 'feat: ', 'feat (api): x', 'feat(a b): x', 'Revert "feat: x"', '', '  ']) {
+    it(`refuses "${title}"`, () => assert.equal(problemsOf(title).length, 1));
+  }
+
+  it('checks every commit subject beside the title', () => {
+    const problems = problemsOf('feat: x', ['fix: a', 'wip', 'test: b', 'typo']);
+    assert.equal(problems.length, 2);
+    assert.match(problems[0], /commit subject "wip"/);
+  });
+});
+
+describe('pr-title: the accepted types', () => {
+  it('falls back to the usual ten', () => assert.deepEqual(readTypes(' '), DEFAULT_TYPES));
+  it('takes words separated by spaces, commas or lines', () => assert.deepEqual(readTypes('feat, fix\nstyle'), ['feat', 'fix', 'style']));
+  it('refuses a type that would change the pattern', () => assert.throws(() => readTypes('feat .*'), /lowercase words/));
+
+  it('fails the run on such a type, rather than accept every title', () => {
+    const lines = [];
+    assert.equal(main({ PR_TITLE: 'anything', TYPES: '.*' }, (line) => lines.push(line)), 1);
+    assert.match(lines[0], /^::error /);
+  });
+});
+
+describe('pr-title: untrusted text', () => {
+  it('keeps a title with a line break inside its one annotation', () => {
+    const lines = [];
+    main({ PR_TITLE: 'x\n::warning::made up' }, (line) => lines.push(line));
+    assert.equal(lines.filter((line) => line.startsWith('::')).length, 1);
+    assert.match(lines[0], /x%0A::warning::made up/);
+  });
+});
+
+describe('pr-title: the step', () => {
+  const step = findStep(readAction('pr-title'), 'Check the title and the commit subjects');
+  const FAKE_GH = '#!/bin/sh\n[ -z "$FAKE_GH_FAILS" ] || exit 1\necho "$*" >> "$RUNNER_TEMP/gh-calls"\nprintf "%s" "$FAKE_SUBJECTS"\n';
+  const check = (env) =>
+    runStep(step, {
+      fakes: { gh: FAKE_GH },
+      env: {
+        GITHUB_ACTION_PATH: path.join(REPO_ROOT, 'actions/pr-title'),
+        GITHUB_REPOSITORY: 'owner/repo',
+        PR_NUMBER: '7',
+        PR_TITLE: 'feat: x',
+        PR_COMMITS: '1',
+        TYPES: '',
+        CHECK_COMMITS: 'true',
+        FAKE_SUBJECTS: 'feat: x',
+        ...env,
+      },
+    });
+
+  it('passes a conventional title and commits', () => {
+    const r = check({});
+    assert.equal(r.code, 0, r.out);
+    assert.match(r.out, /1 commit subject/);
+  });
+
+  it('fails on a commit subject alone', () => assert.equal(check({ FAKE_SUBJECTS: 'feat: x\nwip' }).code, 1));
+
+  it('leaves the commits alone when told to', () => {
+    const r = check({ CHECK_COMMITS: 'false', FAKE_GH_FAILS: '1' });
+    assert.equal(r.code, 0, r.out);
+  });
+
+  it('fails when GitHub does not answer, rather than check nothing', () => assert.notEqual(check({ FAKE_GH_FAILS: '1' }).code, 0));
+  it('fails outside a pull request', () => assert.equal(check({ PR_NUMBER: '' }).code, 1));
+  it('refuses a check-commits that is neither true nor false', () => assert.equal(check({ CHECK_COMMITS: 'yes' }).code, 1));
+
+  it('still checks when the action is reached through a symlink', () => {
+    const link = path.join(scratchDir('pr-title-'), 'action');
+    symlinkSync(path.join(REPO_ROOT, 'actions/pr-title'), link);
+    assert.equal(check({ GITHUB_ACTION_PATH: link, PR_TITLE: 'Add gift cards' }).code, 1);
+  });
+
+  it('runs nothing that a title holds', () => {
+    const r = check({ PR_TITLE: 'feat: $(touch pwned) `touch pwned`', FAKE_SUBJECTS: 'fix: $(exit 9)' });
+    assert.equal(r.code, 0, r.out);
+  });
+
+  it('says when it read only the first hundred commits', () => assert.match(check({ PR_COMMITS: '140' }).out, /::notice .*140 commits/));
+});
