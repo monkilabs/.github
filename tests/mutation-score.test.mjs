@@ -9,12 +9,13 @@ import path from 'node:path';
 import { afterEach, describe, it } from 'node:test';
 import { asPatterns } from '../actions/mutation-score/mutation-score.mjs';
 import { readFloors } from '../actions/mutation-score/select.mjs';
-import { REPO_ROOT, cleanUp, findStep, readAction, runStep, scratchDir } from './harness.mjs';
+import { REPO_ROOT, cleanUp, findJobStep, findStep, readAction, readWorkflow, runStep, scratchDir } from './harness.mjs';
 
 afterEach(cleanUp);
 
 const action = readAction('mutation-score');
 const step = findStep(action, 'Measure the mutation score');
+const workflow = readWorkflow('mutation-score.yml');
 
 const GIT_ENV = {
   PATH: process.env.PATH,
@@ -359,12 +360,65 @@ describe('mutation-score: the files the command gets', () => {
   });
 });
 
-describe('mutation-score: the action', () => {
+describe('mutation-score: the action and mutation-score.yml', () => {
+  const job = workflow.jobs.mutation;
+  // PyYAML reads the key `on` as the boolean true; yq keeps it.
+  const inputs = (workflow.on ?? workflow.true).workflow_call.inputs;
+  const named = (name) => job.steps.find((s) => s.name === name);
+
   it('passes every input through the environment, and names every output', () => {
     assert.equal(step.run.trim(), 'node "${GITHUB_ACTION_PATH}/mutation-score.mjs"');
     for (const input of Object.keys(action.inputs)) assert.ok(Object.values(step.env).includes(`\${{ inputs.${input} }}`), `${input} reaches the script`);
     const root = repo(unit('src/a', 'a'));
     const names = [...Object.keys(select(root).outputs), 'measured', 'below'];
     assert.deepEqual(Object.keys(action.outputs).sort(), names.sort());
+  });
+
+  it('chooses the units first, and does nothing else without one', () => {
+    assert.deepEqual(job.steps.map((s) => s.name), ['Checkout', 'Choose the units', 'Setup Node.js', 'Install dependencies', "Add the caller's environment", 'Mutate the units and report']);
+    for (const s of job.steps.slice(2)) assert.match(s.if, /^steps\.units\.outputs\.run == 'true'/, s.name);
+    assert.deepEqual(named('Checkout').with, { 'fetch-depth': 2, 'persist-credentials': false });
+  });
+
+  it('has a time limit and an ARM runner, and may only read', () => {
+    assert.equal(inputs.runner.default, 'ubuntu-24.04-arm');
+    assert.equal(job['timeout-minutes'], '${{ inputs.timeout-minutes }}');
+    assert.equal(inputs['timeout-minutes'].default, 60);
+    assert.deepEqual(workflow.permissions, { contents: 'read' });
+    assert.equal(job.permissions, undefined);
+  });
+
+  it('pins every action by commit SHA, this repository\'s own by one', () => {
+    for (const s of job.steps.filter((s) => s.uses)) assert.match(s.uses, /^[\w.-]+\/[\w./-]+@[0-9a-f]{40}$/, s.uses);
+    assert.equal(named('Choose the units').uses, named('Mutate the units and report').uses);
+    assert.match(named('Choose the units').uses, /^monkilabs\/\.github\/actions\/mutation-score@/);
+  });
+
+  it('hands both stages their inputs, with the action\'s own defaults', () => {
+    const [first, second] = [named('Choose the units').with, named('Mutate the units and report').with];
+    assert.equal(first.stage, 'select');
+    assert.equal(second.stage, 'run');
+    assert.equal(second.plan, '${{ steps.units.outputs.plan }}');
+    for (const input of ['path', 'ignore', 'extensions', 'exclude', 'manifest', 'command', 'report-path']) {
+      assert.equal({ ...first, ...second }[input], `\${{ inputs.${input} }}`, input);
+      if (input !== 'command') assert.equal(inputs[input].default, action.inputs[input].default, input);
+    }
+    assert.equal(first.scope, undefined, 'the event decides');
+    assert.equal(action.inputs.scope.default, "${{ github.event_name == 'pull_request' && 'changed' || 'all' }}");
+  });
+
+  it('splices no expression into a script', () => {
+    for (const s of job.steps.filter((s) => s.run)) assert.doesNotMatch(s.run, /\$\{\{/, s.name);
+  });
+
+  it("adds the caller's environment, and refuses a line that is none", () => {
+    const add = findJobStep(workflow, 'mutation', "Add the caller's environment");
+    const file = path.join(scratchDir('mutation-env-'), 'env');
+    writeFileSync(file, '');
+    assert.equal(runStep(add, { env: { GITHUB_ENV: file, EXTRA_ENV: 'A=1\n\nB=x y' } }).code, 0);
+    assert.equal(readFileSync(file, 'utf8'), 'A=1\nB=x y\n');
+    const r = runStep(add, { env: { GITHUB_ENV: file, EXTRA_ENV: 'A<<END' } });
+    assert.equal(r.code, 1);
+    assert.match(r.out, /Line 1 of the env input is not NAME=value/);
   });
 });
