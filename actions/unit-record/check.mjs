@@ -2,9 +2,8 @@
 //
 //   1. Did the job in record mode run? A unit that was there before this pull
 //      request and has a blank record says it did not.
-//   2. Did one session write both the code and the acceptance tests of a
-//      critical or standard unit in this pull request (rule 8 of the
-//      manifesto)? One commit that touches both did, and so did two commits
+//   2. Did one session write both the code and the acceptance tests of a unit
+//      in this pull request (rule 8 of the manifesto)? One commit that touches both did, and so did two commits
 //      that name the same AI-Session.
 //   3. Is the exception for rule 8 in the manifest, if there is one, complete
 //      and still running? Then it allows 2.
@@ -30,10 +29,11 @@ const NEEDED = ['rule', 'owner', 'reason', 'until'];
 const isDay = (value) => /^\d{4}-\d{2}-\d{2}$/.test(value) && new Date(`${value}T00:00:00Z`).toJSON()?.slice(0, 10) === value;
 
 /**
- * The manifest's exception for rule 8: `active` when one is complete and its
- * last day has not passed, and a problem for each that is not. An entry
- * without a rule could be this one, so it is a problem too; one for another
- * rule is another check's.
+ * The manifest's exceptions for rule 8: `active` holds each that is complete
+ * and whose last day has not passed, with the units it names (`null`: all), and
+ * there is a problem for each that is not. An entry without a rule could be
+ * this one, so it is a problem too; one for another rule, or for a `gate` that
+ * the project has not built, is another check's.
  */
 export function readException(text, today) {
   const problems = [];
@@ -43,18 +43,19 @@ export function readException(text, today) {
     if (!Array.isArray(entries)) throw new ManifestError('exceptions is not a list.');
   } catch (error) {
     if (!(error instanceof ManifestError)) throw error;
-    return { active: null, problems: [`Cannot read the exceptions: ${error.message}`] };
+    return { active: [], problems: [`Cannot read the exceptions: ${error.message}`] };
   }
-  let active = null;
+  const active = [];
   for (const entry of entries) {
     const value = (key) => String(entry?.[key] ?? '').trim();
     if (value('rule') !== '' && Number(value('rule')) !== RULE) continue;
+    if (value('rule') === '' && value('gate') !== '') continue;
     const missing = NEEDED.filter((key) => value(key) === '');
     const name = value('rule') === '' ? 'An exception' : `The exception for rule ${RULE}`;
     if (missing.length > 0) problems.push(`${name} has no ${missing.join(' and no ')}. Each one needs ${NEEDED.join(', ')}.`);
     else if (!isDay(value('until'))) problems.push(`${name} ends on "${tidy(value('until'), 40)}", which is not a date such as 2027-03-31.`);
     else if (value('until') < today) problems.push(`${name} ended on ${value('until')}. Follow the rule again and delete the entry, or agree on a new date with its owner.`);
-    else active ??= { until: value('until'), owner: tidy(value('owner'), 60) };
+    else active.push({ until: value('until'), owner: tidy(value('owner'), 60), units: entry.units == null ? null : [entry.units].flat().map(String) });
   }
   return { active, problems };
 }
@@ -127,11 +128,11 @@ export async function checkUnits({ cwd, units, api, pull, manifest, defaultBranc
   let apart = 0;
 
   const manifestFile = path.join(cwd, manifest);
-  const exception = existsSync(manifestFile) ? readException(readFileSync(manifestFile, 'utf8'), today) : { active: null, problems: [] };
+  const exception = existsSync(manifestFile) ? readException(readFileSync(manifestFile, 'utf8'), today) : { active: [], problems: [] };
   for (const text of exception.problems) problems.push({ file: manifest, title: `Exception for rule ${RULE}`, text });
 
   const changed = partsChanged(net.files, units);
-  const candidates = units.filter((unit) => unit.risk !== 'low' && changed.get(unit)?.has('code') && changed.get(unit).has('tests'));
+  const candidates = units.filter((unit) => changed.get(unit)?.has('code') && changed.get(unit).has('tests'));
   if (candidates.length > 0) {
     const { commits, complete } = await api.commitsOf(pull);
     let whole = complete && net.complete;
@@ -148,9 +149,10 @@ export async function checkUnits({ cwd, units, api, pull, manifest, defaultBranc
       const { verdict, how } = judge({ code: wrote('code'), tests: wrote('tests'), complete: whole, unexplained });
       const file = fileOf(unit, 'SPEC.md');
       const name = unit.id ?? unit.dir;
+      const waiver = exception.active.find((entry) => entry.units === null || entry.units.includes(unit.id));
       if (verdict === 'apart') apart += 1;
-      else if (exception.active) {
-        allowed.push({ file, title: 'Allowed by an exception', text: `${name}: ${how}. The exception for rule ${RULE} allows it until ${exception.active.until} (owner: ${exception.active.owner}).` });
+      else if (waiver) {
+        allowed.push({ file, title: 'Allowed by an exception', text: `${name}: ${how}. The exception for rule ${RULE} allows it until ${waiver.until} (owner: ${waiver.owner}).` });
       } else if (verdict === 'both') {
         problems.push({
           file,

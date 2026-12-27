@@ -1,8 +1,7 @@
 // unit.json: reading it, telling which of its fields are blank, and writing
 // it. The fields this action answers for are the spec's hash, who built the
 // code with which tool and when, and who wrote the acceptance tests. The rest
-// (the scores, the generator, edited_by_hand) is other tools' and stays as
-// it is.
+// (such as the scores) is other tools' and stays as it is.
 import { createHash } from 'node:crypto';
 import { lstatSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
@@ -17,7 +16,7 @@ const isObject = (value) => typeof value === 'object' && value !== null && !Arra
 const emptyRecord = (id) => ({
   id,
   spec: null,
-  built: { model: null, tool: null, date: null, generator: null, edited_by_hand: null },
+  built: { model: null, tool: null, date: null },
   acceptance_tests_by: null,
   strength: null,
   parts: { tests: null, requirements: null, production: null, structure: null, rebuild: null },

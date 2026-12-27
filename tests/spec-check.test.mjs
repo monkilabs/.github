@@ -141,6 +141,15 @@ describe('spec-check: requirements and tests', () => {
 });
 
 describe('spec-check: the spec itself', () => {
+  it('asks a unit with a shared spec for no requirement of its own', () => {
+    const files = (line) => ({
+      'src/limit/SPEC.md': `---\nid: shop.limit\nrisk: standard\nowner: jana\n${line}---\n\n## Purpose\n\nHolds back.\n`,
+      'src/limit/acceptance/limit.test.ts': "it('RATE-1 answers', () => {});\n",
+    });
+    assert.deepEqual(problems(files('shared: specs/rate-limit@1.2.0\n')), []);
+    assert.deepEqual(problems(files('')), ['src/limit/SPEC.md:1 No requirements', 'src/limit/acceptance/limit.test.ts:1 Test without a requirement']);
+  });
+
   it('fails missing or wrong front matter', () => {
     assert.deepEqual(problems({ 'a/SPEC.md': '# A\n' }), ['a/SPEC.md:1 Spec front matter']);
     const root = tree({ 'a/SPEC.md': '---\nrisk: high\n---\n' });
@@ -164,14 +173,19 @@ describe('spec-check: the spec itself', () => {
     assert.deepEqual(front, { id: 'a.b', depends_on: ['c.d', 'e.f'], tags: ['x', 'y'] });
   });
 
-  it('fails an open question wherever it stands, but not one in a code block or a sentence', () => {
-    const text = `${SPEC}\n## Open questions\n\n- OPEN: how long does a code live?\n\nOPEN: and who pays?\n\n\`\`\`\nOPEN: an example\n\`\`\`\nWrite it as OPEN: like this.\n`;
-    assert.deepEqual(problems({ ...GOOD, 'src/reset/SPEC.md': text }), ['src/reset/SPEC.md:21 Open question', 'src/reset/SPEC.md:23 Open question']);
+  it('fails an open question wherever it stands, but not one in a code block or where the template explains it', () => {
+    const text = `${SPEC}\n## Open questions\n\n- OPEN: how long does a code live?\n\nOPEN: and who pays?\n\n\`\`\`\nOPEN: an example\n\`\`\`\nWrite each one as \`OPEN: …\`.\n- A code is short. OPEN: how short?\n- **OPEN:** and how long?\n`;
+    assert.deepEqual(problems({ ...GOOD, 'src/reset/SPEC.md': text }), [21, 23, 29, 30].map((line) => `src/reset/SPEC.md:${line} Open question`));
+    assert.deepEqual(parseSpec(`${FRONT}## Requirements\n\n- ABC-1  It answers. OPEN: how fast?\n- OPEN: what else?\n`), {
+      ...parseSpec(FRONT),
+      requirements: [{ id: 'ABC-1', line: 9 }],
+      open: [{ line: 9, text: 'OPEN: how fast?' }, { line: 10, text: 'OPEN: what else?' }],
+    });
   });
 
-  it('reads no requirement from a code block or another section', () => {
-    const spec = parseSpec(`${FRONT}## Requirements\n\n\`\`\`md\n- ABC-1  An example.\n\`\`\`\n- ABC-2  Real.\n\n## Limits\n\n- 300 ms\n- ABC-3  Not here.\n`);
-    assert.deepEqual(spec.requirements.map((r) => r.id), ['ABC-2']);
+  it('reads a requirement under every heading, but none from a code block', () => {
+    const spec = parseSpec(`${FRONT}## Requirements\n\n\`\`\`md\n- ABC-1  An example.\n\`\`\`\n- ABC-2  Real.\n\n## Limits\n\n- 300 ms\n- ABC-3  95% of replies take less than 300 ms.\n`);
+    assert.deepEqual(spec.requirements.map((r) => r.id), ['ABC-2', 'ABC-3']);
     assert.deepEqual(spec.unnumbered, []);
   });
 

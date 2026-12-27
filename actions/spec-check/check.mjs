@@ -15,7 +15,10 @@ const SKIPPED_DIRS = new Set(['node_modules', 'dist', 'build', 'out', 'coverage'
 /** `PWR-2`, and `PWR-A1` for a line under "Always true". */
 const ID = /[A-Z][A-Z0-9]*-A?\d+/;
 const ID_AT_START = new RegExp(`^(${ID.source})(?![\\w-])\\s*(.*)$`);
+/** Every line here is a requirement, so one without an ID is a slip. Elsewhere only a line that starts with an ID is one. */
 const REQUIREMENT_SECTIONS = new Set(['requirements', 'always true']);
+/** How a spec's template writes the word when it explains it. */
+const OPEN_EXPLAINED = '`OPEN: …`';
 
 /** Test files by the names the common runners look for; anything else in acceptance/ is a helper. */
 export const TEST_FILE = /(?:\.(?:test|spec)\.[^.]+|_(?:test|spec)\.[^.]+|Tests?\.[^.]+)$|^test_.+\.[^.]+$/;
@@ -127,13 +130,11 @@ export function parseSpec(text) {
     }
     const item = /^[-*+]\s+(.*)$/.exec(line);
     const body = (item ? item[1] : line).trim().replace(/^[*_`]+/, '');
-    if (/^OPEN:/.test(body)) {
-      spec.open.push({ line: i + 1, text: body });
-    } else if (item && REQUIREMENT_SECTIONS.has(section)) {
-      const match = ID_AT_START.exec(body);
-      if (match) spec.requirements.push({ id: match[1], line: i + 1 });
-      else spec.unnumbered.push({ line: i + 1, text: item[1].trim() });
-    }
+    const open = /\bOPEN:.*/.exec(line.replaceAll(OPEN_EXPLAINED, ''));
+    if (open) spec.open.push({ line: i + 1, text: open[0] });
+    const match = item && ID_AT_START.exec(body);
+    if (match) spec.requirements.push({ id: match[1], line: i + 1 });
+    else if (item && !open && REQUIREMENT_SECTIONS.has(section)) spec.unnumbered.push({ line: i + 1, text: item[1].trim() });
   }
   return spec;
 }
@@ -207,8 +208,10 @@ export function checkSpecs(root, { cwd = root, ignore = [] } = {}) {
       if (seen.has(id)) add(file, line, 'Repeated requirement ID', `${id} is already at ${seen.get(id)}. Give this one the next free number.`);
       else seen.set(id, at(file, line));
     }
-    if (requirements.length === 0 && unit.unnumbered.length === 0 && ['critical', 'standard'].includes(front?.risk)) {
-      add(file, 1, 'No requirements', `A ${front.risk} unit needs at least one requirement under "## Requirements".`);
+    // Its requirements stand in a spec that several apps share, and are checked there.
+    const shared = typeof front?.shared === 'string' && front.shared !== '';
+    if (requirements.length === 0 && unit.unnumbered.length === 0 && !shared && ['critical', 'standard'].includes(front?.risk)) {
+      add(file, 1, 'No requirements', `A ${front.risk} unit needs at least one requirement with an ID.`);
     }
 
     const ids = new Set(requirements.map((r) => r.id));
@@ -216,7 +219,7 @@ export function checkSpecs(root, { cwd = root, ignore = [] } = {}) {
     const tested = new Set();
     for (const test of filesIn(path.join(dir, 'acceptance')).filter((f) => TEST_FILE.test(path.basename(f)))) {
       const named = idsNamed(readFileSync(test, 'utf8'), prefixes);
-      if (named.size === 0) {
+      if (named.size === 0 && !shared) {
         add(test, 1, 'Test without a requirement', `This acceptance test names no requirement of ${path.relative(cwd, file)}. Put the ID it proves in its title.`);
       }
       for (const [id, line] of named) {

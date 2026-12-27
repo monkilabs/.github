@@ -1259,12 +1259,19 @@ fails, with an annotation on the line:
 
 - front matter that is missing, or has no `id`, no `owner`, or another `risk`;
 - two units with one `id`, or a `depends_on` that names no unit;
-- a requirement without an ID, or an ID used twice in the repository;
+- a line under *Requirements* or *Always true* without an ID, or an ID used
+  twice in the repository;
 - a critical or standard unit with no requirement;
 - a requirement no acceptance test names;
 - an acceptance test that names no requirement, or one its spec lacks;
-- a line that starts with `OPEN:`, a question still waiting for an answer;
+- a line with `OPEN:`, a question still waiting for an answer;
 - a `unit.json` that is not JSON, or has another unit's `id`.
+
+Under every other heading, such as *Limits*, *Stored data* or *Signals*, a list
+item that starts with an ID is a requirement like the others. A unit whose
+requirements stand in a spec that several apps share names it in its front
+matter (`shared: specs/rate-limit@1.2.0`). It needs none of its own, and its
+tests are not held against one.
 
 An ID in a comment line, or on the line of a skipped test, does not count. The
 action cannot tell whether a test proves its requirement: that is for a
@@ -1335,12 +1342,12 @@ For every unit whose files changed since its record was written:
 | Field | Written |
 | --- | --- |
 | `spec` | The sha256 of `SPEC.md`, whenever it differs |
-| `built.model`, `built.tool`, `built.date` | When the unit's code changed: everything in the folder but `SPEC.md`, `contract.*`, `unit.json` and `acceptance/` |
+| `built.model`, `built.tool`, `built.date` | When the unit's code changed: everything in the folder but `SPEC.md`, `contract.*`, `unit.json`, `acceptance/`, `migrations/` and `content/` |
 | `acceptance_tests_by` | When `acceptance/` changed |
 
-The scores, `generator` and `edited_by_hand` stay as they are. Several writers
-are all named, separated by commas. A tool nobody named is `unknown`. A unit
-that only moved to another folder keeps its record.
+Other fields, such as the scores, stay as they are. Several writers are all
+named, separated by commas. A tool nobody named is `unknown`. A unit that only
+moved to another folder keeps its record.
 
 A blank record of an older unit is filled from history. Where a commit from
 before this push names no model, the record says `unknown`, not `person`:
@@ -1358,13 +1365,14 @@ On a pull request, it fails on:
 
 - **A blank record** of a unit that was there before: the job in record mode
   did not run. What the pull request itself adds may be blank.
-- **One session writing both** the code and the acceptance tests of a critical
-  or standard unit: one commit that touches both, or commits with the same
-  `AI-Session`. The empty test file that a unit generator leaves does not
+- **One session writing both** the code and the acceptance tests of a unit: one
+  commit that touches both, or commits with the same `AI-Session`. The empty test file that a unit generator leaves does not
   count; anything else in `acceptance/` does.
 - **An exception for rule 8** in `manifest.yaml` that has expired or lacks its
   `rule`, `owner`, `reason` or `until`. A complete one allows the point above
-  through its last day.
+  through its last day, for every unit or only for those in its `units` list. An
+  entry with a `gate` instead of a rule names a check that the project lacks,
+  and is left alone.
 
 When both changed and a commit names no session, the action **cannot tell**. It
 says so in a warning, counts the unit in the `undecided` output, and neither

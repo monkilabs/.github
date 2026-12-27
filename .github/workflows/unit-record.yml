@@ -115,7 +115,7 @@ jobs:
 
       - name: Fill in the records and push them
         id: record
-        uses: monkilabs/.github/actions/unit-record@1d4ca4feeb09e180c12bc41b7bea5d4849d88e94 # monkilabs/.github, feat/unit-records
+        uses: monkilabs/.github/actions/unit-record@6cb5f952c5609b06d3322f9a99d28b299df095c1 # monkilabs/.github, feat/manifesto-0.5
         with:
           mode: record
           path: ${{ inputs.path }}

@@ -9,13 +9,15 @@
 #   record  On the default branch after each merge. For every unit whose files
 #           changed since its record was written, fills in unit.json: the spec's
 #           sha256, built.model, built.tool and built.date when its code changed,
-#           acceptance_tests_by when acceptance/ changed. Fields it cannot know
-#           (the scores, the generator, edited_by_hand) stay as they are. With
+#           acceptance_tests_by when acceptance/ changed. A contract, migrations/
+#           and content/ are kept, so no author of the code comes from them.
+#           Fields it cannot know, such as the scores, stay as they are. With
 #           `push`, one commit, pushed to the default branch.
 #   check   On a pull request. Fails on a unit that was there before and has a
-#           blank record (the job above did not run); on a critical or standard
-#           unit whose code and acceptance tests one session wrote; and on an
-#           exception for rule 8 in the manifest that is expired or incomplete.
+#           blank record (the job above did not run); on a unit whose code and
+#           acceptance tests one session wrote; and on an exception for rule 8
+#           in the manifest that is expired or incomplete. An exception with
+#           `units: [id, id]` allows it for those only.
 #   report  The same checks as warnings, for the weeks in which a team looks at
 #           what a new gate would have stopped.
 #
