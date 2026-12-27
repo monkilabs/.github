@@ -88,12 +88,12 @@ describe('unit-record check: who wrote the code and the tests', () => {
     }
   });
 
-  it('asks a critical unit and one with an unknown risk, not a low one', async () => {
+  it('asks a unit of every risk', async () => {
     assert.equal((await check(together, { files: recorded(CART, 'shop.cart', 'critical') })).code, 1);
     assert.equal((await check(together, { files: recorded(CART, 'shop.cart', 'hihg') })).code, 1);
     const low = await check(together, { files: recorded(CART, 'shop.cart', 'low') });
-    assert.equal(low.code, 0, low.out);
-    assert.match(low.out, /0 units had both/);
+    assert.equal(low.code, 1, low.out);
+    assert.match(low.out, BOTH);
   });
 
   it('has nothing to ask when only one of the two changed, or each in another unit', async () => {
@@ -273,6 +273,14 @@ describe('unit-record check: the exception for rule 8', () => {
     assert.equal((await check(apart, { files })).code, 1);
   });
 
+  it('allows only the units that an exception names', async () => {
+    const files = (units) => ({ ...recorded(), 'manifest.yaml': `exceptions:\n${entry()}    units: ${units}\n` });
+    assert.equal((await check(together, { files: files('[shop.other, shop.cart]') })).code, 0);
+    const other = await check(together, { files: files('[shop.other]') });
+    assert.equal(other.code, 1);
+    assert.match(other.out, BOTH);
+  });
+
   it('fails an incomplete one, and one it cannot read', () => {
     const problems = (text) => readException(`exceptions:\n${text}`, '2026-12-24').problems.join('\n');
     assert.match(problems(entry({ owner: undefined })), /^The exception for rule 8 has no owner\. Each one needs rule, owner, reason, until\.$/);
@@ -287,9 +295,10 @@ describe('unit-record check: the exception for rule 8', () => {
 
   it('leaves the other rules to their own checks', () => {
     const read = (text) => readException(`exceptions:\n${text}`, '2026-12-24');
-    assert.deepEqual(read(entry({ rule: 11, until: '2020-01-01' })), { active: null, problems: [] });
-    assert.deepEqual(read(entry({ rule: 11 }) + entry({ rule: '"8"' })).active, { until: '2027-03-31', owner: 'jana' });
-    assert.deepEqual(readException('language: go\n', '2026-12-24'), { active: null, problems: [] });
+    assert.deepEqual(read(entry({ rule: 11, until: '2020-01-01' })), { active: [], problems: [] });
+    assert.deepEqual(read('  - gate: Mutation score, End-to-end\n    owner: jana\n    reason: r\n    until: 2020-01-01\n'), { active: [], problems: [] });
+    assert.deepEqual(read(entry({ rule: 11 }) + entry({ rule: '"8"' })).active, [{ until: '2027-03-31', owner: 'jana', units: null }]);
+    assert.deepEqual(readException('language: go\n', '2026-12-24'), { active: [], problems: [] });
   });
 
   it('reads the manifest it is given', async () => {

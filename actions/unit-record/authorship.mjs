@@ -78,7 +78,7 @@ function isEmptyShell({ file, added, patch }) {
 export function followMoves(files, units) {
   for (const { file, from } of files) {
     const owner = from === null ? null : ownerOf(file, units);
-    if (!owner || !['spec', 'contract', 'record'].includes(owner.part)) continue;
+    if (!owner || !['spec', 'contract', 'record', 'kept'].includes(owner.part)) continue;
     const old = from === owner.rest ? '' : from.endsWith(`/${owner.rest}`) ? from.slice(0, -owner.rest.length - 1) : null;
     if (old !== null && !owner.unit.dirs.includes(old)) owner.unit.dirs.push(old);
   }

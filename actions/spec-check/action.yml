@@ -8,11 +8,14 @@
 #   - front matter that is missing, or has no id, no owner, or a risk other
 #     than critical, standard and low;
 #   - two units with one id, or a depends_on that names no unit;
-#   - a requirement without an ID, or an ID written twice in the repository;
-#   - a critical or standard unit with no requirement;
+#   - a line under Requirements or Always true without an ID, or an ID written
+#     twice in the repository. Under every other heading (Limits, Stored data,
+#     Signals) a list item that starts with an ID is a requirement too;
+#   - a critical or standard unit with no requirement, unless its front matter
+#     names the spec it shares with other apps (`shared: specs/name@1.2.0`);
 #   - a requirement no acceptance test names;
 #   - an acceptance test that names no requirement, or one its spec lacks;
-#   - a line that starts with OPEN:, a question still waiting for an answer;
+#   - a line with OPEN:, a question still waiting for an answer;
 #   - a unit.json that is not JSON, or is another unit's.
 #
 # IT READS TEXT, NOT CODE, so it works for tests in any language. A test names a
