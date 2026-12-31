@@ -60,7 +60,7 @@ on:
         type: string
         default: 'chore: record who built the changed units'
       node-version:
-        description: "A Node version spec, 20 or later. The action installs nothing, so this need not be the project's own version."
+        description: "A Node version spec, 22.18 or later. The action installs nothing, so this need not be the project's own version."
         required: false
         type: string
         default: '24'

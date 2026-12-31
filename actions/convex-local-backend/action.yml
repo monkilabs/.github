@@ -144,7 +144,7 @@ runs:
   using: composite
   steps:
     # Every input, before anything is downloaded or started. Each later step
-    # passes only the inputs its subcommand reads (backend.mjs, STEP_INPUTS).
+    # passes only the inputs its subcommand reads (backend.ts, STEP_INPUTS).
     - name: Check the inputs
       shell: bash
       env:
@@ -163,7 +163,7 @@ runs:
         URL_ENV: ${{ inputs.url-env }}
         SITE_URL_ENV: ${{ inputs.site-url-env }}
         FUNCTION_LOGS: ${{ inputs.function-logs }}
-      run: node "$GITHUB_ACTION_PATH/backend.mjs" check
+      run: node "$GITHUB_ACTION_PATH/backend.ts" check
 
     # The version names the cache entry, so it is known before the restore.
     # The latest changes every week or two, and each version is one entry.
@@ -175,7 +175,7 @@ runs:
         ATTEMPTS: ${{ inputs.attempts }}
         RETRY_SECONDS: ${{ inputs.retry-seconds }}
         VERSION_URL: https://version.convex.dev/v1/local_backend_version
-      run: node "$GITHUB_ACTION_PATH/backend.mjs" version
+      run: node "$GITHUB_ACTION_PATH/backend.ts" version
 
     # The key ends in the architecture, not the version: the binary is native,
     # and a key ending in digits reads as a run id to cache pruning that keeps
@@ -198,7 +198,7 @@ runs:
         RETRY_SECONDS: ${{ inputs.retry-seconds }}
         RESOLVED_VERSION: ${{ steps.version.outputs.version }}
         DOWNLOAD_BASE_URL: https://github.com/convex/convex-backend/releases/download
-      run: node "$GITHUB_ACTION_PATH/backend.mjs" binary
+      run: node "$GITHUB_ACTION_PATH/backend.ts" binary
 
     # Right after the download, not at the end of the job: a failed push or a
     # failed test later should not throw the download away.
@@ -226,4 +226,4 @@ runs:
         SITE_URL_ENV: ${{ inputs.site-url-env }}
         FUNCTION_LOGS: ${{ inputs.function-logs }}
         BINARY: ${{ steps.binary.outputs.path }}
-      run: node "$GITHUB_ACTION_PATH/backend.mjs" start
+      run: node "$GITHUB_ACTION_PATH/backend.ts" start

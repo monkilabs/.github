@@ -65,4 +65,4 @@ runs:
             exit 1
             ;;
         esac
-        node "${GITHUB_ACTION_PATH}/check.mjs"
+        node "${GITHUB_ACTION_PATH}/check.ts"

@@ -1,0 +1,18 @@
+{
+  "name": "monkilabs-github",
+  "private": true,
+  "description": "What it takes to work on these actions. A job that uses one installs nothing",
+  "type": "module",
+  "scripts": {
+    "typecheck": "tsc",
+    "test": "node --test \"tests/*.test.ts\"",
+    "check": "npm run typecheck && npm test"
+  },
+  "engines": {
+    "node": ">=22.18"
+  },
+  "devDependencies": {
+    "@types/node": "^22.20.8",
+    "typescript": "^7.1.2"
+  }
+}

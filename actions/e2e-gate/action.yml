@@ -15,12 +15,12 @@
 #          step was skipped) or only skipped tests fails.
 #
 # Run the projects the nx stage names, by name: never ask `nx affected` again
-# at run time (gate.mjs says why), and never from the Nx cache, where a
+# at run time (gate.ts says why), and never from the Nx cache, where a
 # replayed pass proves nothing about this change. Delete each report before
 # the run, so a stale one cannot stand in for it.
 #
 # Every answer the gate cannot reach cleanly is `run`. The reason goes to the
-# job summary either way. gate.mjs has the rules.
+# job summary either way. gate.ts has the rules.
 #
 # CALLER'S JOB: check out first (the merge commit, actions/checkout's default
 # on a pull request). For the nx stage, install the workspace (setup-nx). For
@@ -126,4 +126,4 @@ runs:
         PROJECTS: ${{ inputs.projects }}
         ONLY: ${{ inputs.only }}
         REPORT_PATH: ${{ inputs.report-path }}
-      run: node "$GITHUB_ACTION_PATH/gate.mjs" "$STAGE"
+      run: node "$GITHUB_ACTION_PATH/gate.ts" "$STAGE"

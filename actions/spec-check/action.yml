@@ -25,8 +25,8 @@
 #
 # A repository with no SPEC.md passes, so this can be on from the first day.
 #
-# CALLER'S JOB: check out first. Node 20 or later on PATH; nothing is installed,
-# and the script uses only Node's standard library.
+# CALLER'S JOB: check out first. Node 22.18 or later on PATH; nothing is
+# installed, and the script uses only Node's standard library.
 name: Check specs against their tests
 description: "Check each unit's SPEC.md against its acceptance tests: requirements no test names, tests that name none, repeated IDs, open questions, and front matter."
 
@@ -60,4 +60,4 @@ runs:
         SPEC_PATH: ${{ inputs.path }}
         IGNORE: ${{ inputs.ignore }}
         MODE: ${{ inputs.mode }}
-      run: node "${GITHUB_ACTION_PATH}/check.mjs"
+      run: node "${GITHUB_ACTION_PATH}/check.ts"

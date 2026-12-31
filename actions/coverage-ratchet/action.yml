@@ -1,6 +1,6 @@
 # Holds each project's test coverage to a committed baseline file, so coverage
 # can only go up. The rules, and why each exists, are in the header of
-# coverage-ratchet.mjs; this file passes it the inputs and, when asked, pushes
+# coverage-ratchet.ts; this file passes it the inputs and, when asked, pushes
 # the raised baseline.
 #
 # TWO MODES.
@@ -44,7 +44,7 @@
 # Each project writes Istanbul's json-summary (`coverage-summary.json`, from
 # Jest's or Vitest's `json-summary` reporter) into a directory named for the
 # project, at any depth under `coverage-dir`: coverage/apps/web/ for `web`.
-# Runs on the job's Node (20 or later); check out first.
+# Runs on the job's Node (22.18 or later); check out first.
 name: Coverage ratchet
 description: 'Check coverage summaries against a committed baseline file, or raise the baseline to what was measured and push it.'
 
@@ -125,7 +125,7 @@ runs:
         PUSH: ${{ inputs.push }}
         DEFAULT_BRANCH: ${{ inputs.default-branch }}
         API_TOKEN: ${{ inputs.floor-from-default-branch == 'true' && inputs.github-token || '' }}
-      run: node "${GITHUB_ACTION_PATH}/coverage-ratchet.mjs"
+      run: node "${GITHUB_ACTION_PATH}/coverage-ratchet.ts"
 
     # The guards and the retry are explained in this file's header. Only the
     # baseline is committed, whatever else the job left in the checkout.
