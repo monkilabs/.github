@@ -1,6 +1,7 @@
-# Checks this repository's own composite actions: their tests run the real
-# steps with fake commands (tests/), and every action they call must be pinned
-# to a commit SHA with a full version in a comment.
+# Checks this repository's own composite actions: the types of their scripts,
+# their tests, which run the real steps with fake commands (tests/), and the
+# pins: every action they call must be pinned to a commit SHA with a full version
+# in a comment.
 #
 # The actions deploy production for their callers, and a caller runs a broken
 # one only when it deploys, so the check runs here, on every pull request.
@@ -28,9 +29,15 @@ jobs:
           fetch-depth: 1
           persist-credentials: false
 
+      # For the type check only. The tests, like the actions, need none of it.
+      - name: Install TypeScript
+        run: npm ci --ignore-scripts
+
+      - name: Check the types
+        run: npm run typecheck
+
       - name: Run the tests
-        shell: bash
-        run: node --test tests/*.test.mjs
+        run: npm test
 
   pins:
     name: Pins

@@ -1,0 +1,16 @@
+{
+  "compilerOptions": {
+    "noEmit": true,
+    "strict": true,
+    "target": "es2023",
+    "lib": ["es2023"],
+    "module": "nodenext",
+    "types": ["node"],
+    "allowImportingTsExtensions": true,
+    // Node runs these files as they are, so they may hold only what it can leave out.
+    "erasableSyntaxOnly": true,
+    "verbatimModuleSyntax": true,
+    "noUnusedLocals": true
+  },
+  "include": ["actions/**/*.ts", "lib/*.ts", "tests/*.ts"]
+}

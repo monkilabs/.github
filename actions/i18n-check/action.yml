@@ -23,10 +23,10 @@
 # OPTIONAL, OFF BY DEFAULT: plural branches checked against each language's
 # CLDR categories (plural-categories), keys the code reads that the source
 # lacks (unknown-keys), and keys no code reads (unused-keys). The last two scan
-# source-dirs for next-intl calls; the header of usage.mjs says what the scan
+# source-dirs for next-intl calls; the header of usage.ts says what the scan
 # can and cannot see.
 #
-# CALLER'S JOB: check out first. Node 20 or later on PATH; nothing is
+# CALLER'S JOB: check out first. Node 22.18 or later on PATH; nothing is
 # installed, and the scripts use only Node's standard library. Paths are
 # relative to the repository root.
 name: Check translation catalogs
@@ -118,4 +118,4 @@ runs:
         UNKNOWN_KEYS: ${{ inputs.unknown-keys }}
         UNUSED_KEYS: ${{ inputs.unused-keys }}
         DYNAMIC_KEYS: ${{ inputs.dynamic-keys }}
-      run: node "${GITHUB_ACTION_PATH}/check.mjs"
+      run: node "${GITHUB_ACTION_PATH}/check.ts"

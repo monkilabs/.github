@@ -16,6 +16,12 @@ Until this repository has release tags, the comment names the pull request
 that added what you pin, such as `# monkilabs/.github#7`, and pin-check needs a
 `comment-pattern` that accepts it (see its section).
 
+The actions' scripts are TypeScript that Node runs as it is: nothing is built or
+installed, and the Node that runs them must be 22.18 or later. The one on
+GitHub's own Ubuntu and macOS runners is. A job that sets up an older one, or a
+self-hosted runner that has one, needs a newer Node before it moves its pin to a
+version with these scripts; Node 20 stops with `Unknown file extension ".ts"`.
+
 setup-nx and nx-ci expect the Nx workspace and `package-lock.json` at the
 repository root: neither has a working-directory input.
 
@@ -289,7 +295,7 @@ environment can redirect it.
 Seed data, fakes of outside services and checks of your own are steps after
 this one; with `export-env`, their `npx convex run` reaches this backend.
 
-Runs on Linux and macOS runners, x64 and ARM, with Node 22.2 or later. Nothing
+Runs on Linux and macOS runners, x64 and ARM, with Node 22.18 or later. Nothing
 to clean up on a GitHub-hosted runner, which stops a job's processes when the
 job ends. To free the ports sooner, kill the `pid` output, and
 `function-logs-pid` with `function-logs`. A failed run stops what it started.
@@ -584,7 +590,7 @@ checks them against each language's CLDR rules instead.
 The scan behind `unknown-keys` and `unused-keys` follows `useTranslations`,
 `getTranslations` and `createTranslator` calls with a literal namespace, and
 literal keys on them. It cannot see a translator made in a helper, which is
-what `dynamic-keys` is for; the header of `actions/i18n-check/usage.mjs` says
+what `dynamic-keys` is for; the header of `actions/i18n-check/usage.ts` says
 what else it cannot see.
 
 Inputs:
@@ -608,7 +614,7 @@ Inputs:
 Lists are separated by spaces or lines. Quote a pattern that starts with `*`
 (`ignore-keys: '**.few'`): YAML reads a bare `*` as an alias. One catalog
 directory per call: call it once for each. Outputs: none. Secrets: none. Permissions:
-`contents: read`. The action needs a checkout and Node 20 or later.
+`contents: read`. The action needs a checkout and Node 22.18 or later.
 
 ```yaml
 name: Translations
@@ -982,7 +988,7 @@ The reusable workflow is that post-merge job: checkout, setup-nx, your
 coverage command, the action in ratchet mode with `push`, then the Nx cache
 saved. A job that needs its own setup before the tests (a generated file, a
 secret) uses the action directly, with `mode: ratchet` and `push: true`. The
-headers of `actions/coverage-ratchet/action.yml` and `coverage-ratchet.mjs`
+headers of `actions/coverage-ratchet/action.yml` and `coverage-ratchet.ts`
 say why each rule is there.
 
 What it reads:
@@ -1287,7 +1293,7 @@ Inputs:
 | `mode` | `error` | `report` turns every problem into a warning, for a repository that is still writing its specs. |
 
 Outputs: none. Secrets: none. Permissions: `contents: read`. The action needs a
-checkout and Node 20 or later.
+checkout and Node 22.18 or later.
 
 ```yaml
       - name: Check specs against their tests
@@ -1297,7 +1303,7 @@ checkout and Node 20 or later.
 To run it on your machine, from the repository root:
 
 ```sh
-node <a clone of monkilabs/.github>/actions/spec-check/check.mjs
+node <a clone of monkilabs/.github>/actions/spec-check/check.ts
 ```
 
 ## unit-record
@@ -1402,7 +1408,7 @@ Inputs:
 
 Outputs: `changed` and `pushed` in record mode, `problems` and `undecided`, both
 counts, in the others. Secrets: none. Permissions: `contents: read` and
-`pull-requests: read`; `contents: write` for `push`. Needs Node 20 or later, and
+`pull-requests: read`; `contents: write` for `push`. Needs Node 22.18 or later, and
 in record mode a checkout with `fetch-depth: 0`.
 
 ```yaml
@@ -1460,9 +1466,16 @@ was.
 
 `.github/workflows/test-actions.yml` runs on every pull request: the tests in
 `tests/`, which run the actions' real steps with fake `ssh`, `curl`, `npx`,
-`docker`, `cosign` and `sleep`, and the pin check over `actions/`. To run the
-tests locally you need Node 22.2 or later, and `yq` or Python with PyYAML:
+`docker`, `cosign` and `sleep`, the type check of the scripts and the tests, and
+the pin check over `actions/`. To run them locally you need Node 22.18 or later,
+and `yq` or Python with PyYAML:
 
 ```sh
-node --test tests/*.test.mjs
+npm ci          # once: TypeScript and Node's types, for the type check only
+npm run check   # the types, then the tests
 ```
+
+Node leaves the types out and runs the rest, so a script may hold only types that
+can be left out (no `enum`), names the files it imports with their `.ts`, and
+imports nothing but Node's standard library. The type check holds it to the first
+two.

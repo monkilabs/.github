@@ -32,7 +32,7 @@
 # 60 for standard ones where it says nothing, none for low.
 #
 # CALLER'S JOB: check out first, on a pull request the merge commit
-# (actions/checkout's default) with `fetch-depth: 2`. Node 20 or later.
+# (actions/checkout's default) with `fetch-depth: 2`. Node 22.18 or later.
 # mutation-score.yml is the whole job, ready to call.
 name: Mutation score
 description: "Run the caller's mutation command on the units a change touches, and report each unit's score beside its floor. Report only."
@@ -118,4 +118,4 @@ runs:
         PLAN: ${{ inputs.plan }}
         COMMAND: ${{ inputs.command }}
         REPORT_PATHS: ${{ inputs.report-path }}
-      run: node "${GITHUB_ACTION_PATH}/mutation-score.mjs"
+      run: node "${GITHUB_ACTION_PATH}/mutation-score.ts"

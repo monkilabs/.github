@@ -43,9 +43,9 @@
 #
 # CALLER'S JOB: check out first, for record with `fetch-depth: 0` and the
 # credentials kept, for check the merge commit (actions/checkout's default on a
-# pull request). Node 20 or later on PATH; nothing is installed, and the scripts
-# use only Node's standard library. unit-record.yml is the record job, ready to
-# call.
+# pull request). Node 22.18 or later on PATH; nothing is installed, and the
+# scripts use only Node's standard library. unit-record.yml is the record job,
+# ready to call.
 name: Unit record
 description: "Fill in each unit's unit.json after a merge (spec hash, model, tool, date, test writer), or fail a pull request on a blank record or on one session writing both code and acceptance tests."
 
@@ -128,4 +128,4 @@ runs:
         COMMIT_MESSAGE: ${{ inputs.commit-message }}
         DEFAULT_BRANCH: ${{ inputs.default-branch }}
         API_TOKEN: ${{ inputs.github-token }}
-      run: node "${GITHUB_ACTION_PATH}/unit-record.mjs"
+      run: node "${GITHUB_ACTION_PATH}/unit-record.ts"
