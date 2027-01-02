@@ -1,0 +1,62 @@
+# Says whether a scheduled workflow has anything new to test: whether the branch
+# changed since this same workflow last succeeded on it.
+#
+# WHY. A daily run on a day without a merge tests what the day before did and
+# is paid for again. After a failure the answer stays `true`, so a red branch
+# is run, and reported, every day until it is fixed.
+#
+# ONLY FILES THAT COUNT. `ignore` names the ones that change no result, such as
+# documents, or a file this workflow itself commits. When GitHub does not
+# answer, or the earlier commit is gone, the answer is `true`.
+#
+# CALLER'S JOB: grant `actions: read` and `contents: read`, and put
+# `if: steps.<id>.outputs.changed == 'true'` on the steps that cost something.
+# A step and not a job, because every job bills at least a whole minute.
+name: Did the branch change since this workflow last passed?
+description: "Output `changed`: whether the branch has new files to test since this workflow's last successful run on it."
+
+inputs:
+  ignore:
+    description: "An extended regular expression (jq's). A changed file whose path matches does not count."
+    required: false
+    default: '^$'
+
+outputs:
+  changed:
+    description: "'false' on a schedule when nothing that counts changed since the last successful run, 'true' otherwise."
+    value: ${{ steps.compare.outputs.changed }}
+
+runs:
+  using: composite
+  steps:
+    - name: Compare with the last successful run
+      id: compare
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+        EVENT: ${{ github.event_name }}
+        BRANCH: ${{ github.ref_name }}
+        IGNORE: ${{ inputs.ignore }}
+      run: |
+        answer() {
+          echo "changed=$1" >> "$GITHUB_OUTPUT"
+          echo "$2" | tee -a "$GITHUB_STEP_SUMMARY"
+          exit 0
+        }
+        [ "$EVENT" = schedule ] || answer true "Started by ${EVENT}, so it runs."
+        # owner/repo/.github/workflows/<file>@<ref>
+        file="${GITHUB_WORKFLOW_REF%@*}"
+        file="${file##*/}"
+        if ! last="$(gh api --method GET "repos/${GITHUB_REPOSITORY}/actions/workflows/${file}/runs" \
+          -f branch="$BRANCH" -f status=success -f per_page=1 --jq '.workflow_runs[0].head_sha // ""')"; then
+          answer true 'GitHub did not say which run passed last, so it runs.'
+        fi
+        [ -n "$last" ] || answer true 'No run has passed yet, so it runs.'
+        [ "$last" != "$GITHUB_SHA" ] || answer false "Nothing new: ${last:0:9} passed already."
+        # GitHub lists at most 300 files: more than that is a change whatever they are.
+        if ! counted="$(gh api "repos/${GITHUB_REPOSITORY}/compare/${last}...${GITHUB_SHA}" \
+          --jq 'if .status != "ahead" or (.files | length) >= 300 then 1 else [.files[].filename | select(test(env.IGNORE) | not)] | length end')"; then
+          answer true "GitHub could not compare with ${last:0:9}, which passed last, so it runs."
+        fi
+        [ "$counted" != 0 ] || answer false "Nothing new to test since ${last:0:9}, which passed."
+        answer true "Changed since ${last:0:9}, which passed last, so it runs."

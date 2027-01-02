@@ -35,6 +35,7 @@ repository root: neither has a working-directory input.
 | [`pin-check.yml`](#pin-checkyml) | reusable workflow | Fails when an action is not pinned to a commit SHA with a version comment |
 | [`pr-title`](#pr-title) | composite action | Fails a pull request whose title or commit subjects have no conventional-commit type |
 | [`checked-commit`](#checked-commit) | composite action | Says whether the pre-push hook already passed on the pull request's commit, so a job can skip those checks |
+| [`changed-since-green`](#changed-since-green) | composite action | Says whether the branch changed since this workflow last passed, so a scheduled run can skip a quiet day |
 | [`docker-check.yml`](#docker-checkyml) | reusable workflow | Builds a Dockerfile on a pull request, pushing nothing |
 | [`i18n-check.yml`](#i18n-checkyml) | reusable workflow and composite action | Checks next-intl JSON catalogs against the source locale: keys, empty messages, ICU syntax and arguments |
 | [`build-web-image`](#build-web-image) | composite action | Builds a web image natively, pushes it to GHCR by digest and signs the digest with keyless cosign |
@@ -547,6 +548,28 @@ Secrets: none. Permissions: `contents: read`.
 Keep the tests, the audit and the secret scan in CI whatever it says, and run
 everything on the default branch once a day: a hook runs on the author's
 machine, not on the runner.
+
+## changed-since-green
+
+`actions/changed-since-green`. For a scheduled run of everything on the default
+branch: says whether anything changed since this workflow last succeeded there.
+After a failure it keeps saying yes.
+
+| Input | Default | Meaning |
+| --- | --- | --- |
+| `ignore` | none | A regular expression. A changed file whose path matches does not count. |
+
+Secrets: none. Permissions: `actions: read` and `contents: read`.
+
+```yaml
+- id: main
+  uses: monkilabs/.github/actions/changed-since-green@<sha> # v1.5.0
+  with:
+    ignore: '\.md$|^coverage-baseline\.json$'
+- name: Test
+  if: steps.main.outputs.changed == 'true'
+  run: npm test
+```
 
 ## docker-check.yml
 
