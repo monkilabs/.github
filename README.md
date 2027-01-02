@@ -34,6 +34,7 @@ repository root: neither has a working-directory input.
 | [`e2e-gate`](#e2e-gate) | composite action | Decides which Nx e2e projects a change affects before setup, and fails when a chosen one ran no test |
 | [`pin-check.yml`](#pin-checkyml) | reusable workflow | Fails when an action is not pinned to a commit SHA with a version comment |
 | [`pr-title`](#pr-title) | composite action | Fails a pull request whose title or commit subjects have no conventional-commit type |
+| [`checked-commit`](#checked-commit) | composite action | Says whether the pre-push hook already passed on the pull request's commit, so a job can skip those checks |
 | [`docker-check.yml`](#docker-checkyml) | reusable workflow | Builds a Dockerfile on a pull request, pushing nothing |
 | [`i18n-check.yml`](#i18n-checkyml) | reusable workflow and composite action | Checks next-intl JSON catalogs against the source locale: keys, empty messages, ICU syntax and arguments |
 | [`build-web-image`](#build-web-image) | composite action | Builds a web image natively, pushes it to GHCR by digest and signs the digest with keyless cosign |
@@ -509,6 +510,43 @@ jobs:
     steps:
       - uses: monkilabs/.github/actions/pr-title@<sha> # v1.4.0
 ```
+
+## checked-commit
+
+`actions/checked-commit`. For a repository whose pre-push hook runs lint, the
+type check and the build: says whether it already passed on the pull request's
+commit, so that a paid job need not run them again. The header of its
+`action.yml` has the reasoning and the limits.
+
+Two halves. The hook's is `actions/checked-commit/record-pass.sh`, copied beside
+the hook. When every check passed and the checkout is clean, it points
+`refs/checked/<branch>` at the commit, and it removes the notes of branches that
+are gone:
+
+```bash
+. "$(dirname "$0")/record-pass.sh"
+read_pushed_refs            # before anything else reads the hook's input
+# … the checks …
+record_pass "$REMOTE"
+```
+
+CI's is the action. Its output `passed` is `true` only when that note names
+exactly the pull request's head commit. A bot, `git push --no-verify`, a later
+push and an unanswered question all give `false`.
+
+Secrets: none. Permissions: `contents: read`.
+
+```yaml
+- id: checked
+  uses: monkilabs/.github/actions/checked-commit@<sha> # v1.5.0
+- name: Lint
+  if: steps.checked.outputs.passed != 'true'
+  run: npm run lint
+```
+
+Keep the tests, the audit and the secret scan in CI whatever it says, and run
+everything on the default branch once a day: a hook runs on the author's
+machine, not on the runner.
 
 ## docker-check.yml
 
