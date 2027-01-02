@@ -12,6 +12,29 @@ const workflow = readWorkflow('secret-scan.yml');
 
 afterEach(cleanUp);
 
+describe('secret-scan: the title check in the same job', () => {
+  const steps = workflow.jobs.scan.steps;
+  const title = steps.find((step) => step.uses?.startsWith('monkilabs/.github/actions/pr-title@'));
+
+  it('is off unless the caller asks, and reads the commits from the checkout', () => {
+    const inputs = (workflow.on ?? workflow.true).workflow_call.inputs;
+    assert.equal(inputs['check-title'].default, false);
+    assert.equal(title?.with['check-commits'], 'git');
+    assert.match(title?.if, /inputs\.check-title && inputs\.mode == 'pr'/);
+  });
+
+  // A bad title must not hide a leaked secret, nor the other way round.
+  it('comes after the scan and runs whatever the scan found', () => {
+    assert.equal(steps.at(-1), title);
+    assert.match(title?.if, /!cancelled\(\)/);
+  });
+
+  it('asks for no permission a caller of the scan alone does not grant', () => {
+    assert.deepEqual(workflow.permissions, { contents: 'read' });
+    assert.equal(workflow.jobs.scan.permissions, undefined);
+  });
+});
+
 describe('secret-scan: the Infisical CLI comes from its release, checked', () => {
   const step = findJobStep(workflow, 'scan', 'Install the Infisical CLI (pinned)');
 

@@ -1,0 +1,63 @@
+# Says whether a pull request's commit already passed the checks of the
+# repository's pre-push hook, so that a job need not run them a second time.
+#
+# WHY. A hook that runs lint, the type check and the build before every push
+# makes the same steps in CI a formality, and on a private repository each of
+# them is paid for. CI cannot know whether the hook ran: `git push --no-verify`
+# skips it, a bot never has it. So the hook says so. When its checks pass on a
+# clean checkout, with the packages the lockfile names, it points
+# `refs/checked/<branch>` at the commit it checked (record-pass.sh, beside this
+# file), and this action compares that commit with the pull request's.
+#
+# ONLY THAT COMMIT COUNTS. A later push moves the branch and not the note, so
+# it is checked in full unless the hook passes again. No note, a note for
+# another commit or an unanswered question all mean `false`: run everything.
+#
+# WHAT IT IS NOT. Whoever may push a branch may push the note too, so it is a
+# way to save time and not a security control, and a passed hook ran on the
+# author's machine, not on the runner. Keep in CI what differs there or must
+# not be skipped (the tests, the audit, the secret scan), and run everything
+# on the default branch once a day.
+#
+# CALLER'S JOB: run on `pull_request`, grant `contents: read`, and put
+# `if: steps.<id>.outputs.passed != 'true'` on the steps the hook runs too.
+name: Did this commit pass the pre-push checks?
+description: "Output `passed`: whether the pre-push hook recorded that its checks passed on the pull request's head commit."
+
+outputs:
+  passed:
+    description: "'true' when the hook's note names exactly the pull request's head commit, 'false' otherwise."
+    value: ${{ steps.ask.outputs.passed }}
+
+runs:
+  using: composite
+  steps:
+    - name: Read the note of the pre-push hook
+      id: ask
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+        # A branch name is untrusted text: it goes through the environment.
+        BRANCH: ${{ github.head_ref }}
+        COMMIT: ${{ github.event.pull_request.head.sha }}
+      run: |
+        answer() {
+          echo "passed=$1" >> "$GITHUB_OUTPUT"
+          echo "Pre-push checks: $2" | tee -a "$GITHUB_STEP_SUMMARY"
+          exit 0
+        }
+        if [ -z "$BRANCH" ] || [ -z "$COMMIT" ]; then
+          answer false 'this run has no pull request, so everything runs.'
+        fi
+        # Every ref that starts with the name comes back; only the exact one counts.
+        if ! noted="$(gh api "repos/${GITHUB_REPOSITORY}/git/matching-refs/checked/$(jq -rn '$ENV.BRANCH | @uri')" \
+          --jq '.[] | select(.ref == "refs/checked/" + env.BRANCH) | .object.sha')"; then
+          echo "::notice title=Pre-push checks::GitHub did not say whether they passed, so everything runs."
+          answer false 'GitHub did not answer, so everything runs.'
+        fi
+        if [ -z "$noted" ]; then
+          answer false 'no note for this branch, so everything runs.'
+        elif [ "$noted" != "$COMMIT" ]; then
+          answer false "the note is for ${noted:0:9}, not ${COMMIT:0:9}, so everything runs."
+        fi
+        answer true "passed on ${COMMIT:0:9} before the push, so they do not run again."
