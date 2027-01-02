@@ -483,7 +483,7 @@ Inputs:
 | Input | Default | Meaning |
 | --- | --- | --- |
 | `types` | the usual ten | The accepted types, separated by spaces: feat, fix, docs, chore, refactor, perf, test, ci, build and revert. |
-| `check-commits` | `true` | Check the commit subjects too, the first 100. |
+| `check-commits` | `true` | Check the commit subjects too, the first 100. `git` reads them all from the checked-out history instead, for a job that has it. |
 
 Secrets: none. Permissions: `pull-requests: read`, to list the commits. No
 checkout. Give it a workflow of its own: it has to run again when a title is

@@ -2,6 +2,7 @@
 // for real with a fake `gh` that answers with the commit subjects set for it.
 import assert from 'node:assert/strict';
 import { afterEach, describe, it } from 'node:test';
+import { execFileSync } from 'node:child_process';
 import { symlinkSync } from 'node:fs';
 import path from 'node:path';
 import { REPO_ROOT, cleanUp, findStep, readAction, runStep, scratchDir } from './harness.ts';
@@ -51,8 +52,9 @@ describe('pr-title: untrusted text', () => {
 describe('pr-title: the step', () => {
   const step = findStep(readAction('pr-title'), 'Check the title and the commit subjects');
   const FAKE_GH = '#!/bin/sh\n[ -z "$FAKE_GH_FAILS" ] || exit 1\necho "$*" >> "$RUNNER_TEMP/gh-calls"\nprintf "%s" "$FAKE_SUBJECTS"\n';
-  const check = (env: NodeJS.ProcessEnv) =>
+  const check = (env: NodeJS.ProcessEnv, cwd?: string) =>
     runStep(step, {
+      cwd,
       fakes: { gh: FAKE_GH },
       env: {
         GITHUB_ACTION_PATH: path.join(REPO_ROOT, 'actions/pr-title'),
@@ -82,7 +84,35 @@ describe('pr-title: the step', () => {
 
   it('fails when GitHub does not answer, rather than check nothing', () => assert.notEqual(check({ FAKE_GH_FAILS: '1' }).code, 0));
   it('fails outside a pull request', () => assert.equal(check({ PR_NUMBER: '' }).code, 1));
-  it('refuses a check-commits that is neither true nor false', () => assert.equal(check({ CHECK_COMMITS: 'yes' }).code, 1));
+  it('refuses a check-commits it does not know', () => assert.equal(check({ CHECK_COMMITS: 'yes' }).code, 1));
+
+  describe("with check-commits: git", () => {
+    /** A checkout as GitHub makes it: the merge of the pull request's commits into the base. */
+    function checkout(...subjects: string[]) {
+      const cwd = scratchDir('pr-title-git-');
+      const env = { PATH: process.env.PATH, HOME: cwd, GIT_AUTHOR_NAME: 'a', GIT_AUTHOR_EMAIL: 'a@example.com', GIT_COMMITTER_NAME: 'a', GIT_COMMITTER_EMAIL: 'a@example.com' };
+      const git = (...args: string[]) => execFileSync('git', args, { cwd, env });
+      const commit = (subject: string) => git('commit', '-q', '--allow-empty', '-m', subject);
+      git('init', '-q', '-b', 'main');
+      commit('Before these rules');
+      git('update-ref', 'refs/remotes/origin/main', 'HEAD');
+      git('checkout', '-q', '-b', 'change');
+      subjects.forEach(commit);
+      git('checkout', '-q', 'main');
+      git('merge', '-q', '--no-ff', '-m', 'Merge change into main', 'change');
+      return cwd;
+    }
+    const read = (cwd: string, env: NodeJS.ProcessEnv = {}) => check({ CHECK_COMMITS: 'git', BASE_REF: 'main', FAKE_GH_FAILS: '1', PR_COMMITS: '140', ...env }, cwd);
+
+    it('reads the subjects the pull request adds, without the API and without the merge', () => {
+      const r = read(checkout('feat: x', 'fix: y'));
+      assert.equal(r.code, 0, r.out);
+      assert.match(r.out, /2 commit subject/);
+      assert.doesNotMatch(r.out, /::notice/);
+    });
+    it('fails on one of them', () => assert.match(read(checkout('feat: x', 'wip')).out, /commit subject "wip"/));
+    it('fails when the base is not in the checkout, rather than check nothing', () => assert.notEqual(read(checkout('feat: x'), { BASE_REF: 'gone' }).code, 0));
+  });
 
   it('still checks when the action is reached through a symlink', () => {
     const link = path.join(scratchDir('pr-title-'), 'action');

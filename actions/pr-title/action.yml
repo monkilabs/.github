@@ -19,7 +19,9 @@
 #
 # CALLER'S JOB: run on `pull_request`, with `edited` among its types so that a
 # corrected title checks again, and grant `pull-requests: read` when commits are
-# checked. No checkout is needed. The README has the workflow to copy.
+# checked. No checkout is needed. A job that has the full history checked out
+# anyway sets `check-commits: git`, which reads the subjects from it and needs
+# no permission. The README has the workflow to copy.
 name: Check the pull request title
 description: "Fail a pull request whose title or commit subjects do not start with a conventional-commit type."
 
@@ -31,7 +33,9 @@ inputs:
     required: false
     default: ''
   check-commits:
-    description: "'true' checks every commit subject too. Turn it off only where squash is the one way to merge."
+    description: >
+      'true' checks every commit subject too, read from GitHub's API. 'git' reads them from the checked-out
+      history instead. Turn it off only where squash is the one way to merge.
     required: false
     default: 'true'
 
@@ -45,6 +49,7 @@ runs:
         PR_NUMBER: ${{ github.event.pull_request.number }}
         PR_TITLE: ${{ github.event.pull_request.title }}
         PR_COMMITS: ${{ github.event.pull_request.commits }}
+        BASE_REF: ${{ github.base_ref }}
         TYPES: ${{ inputs.types }}
         CHECK_COMMITS: ${{ inputs.check-commits }}
       run: |
@@ -59,9 +64,15 @@ runs:
               --jq '.[] | select((.parents | length) < 2) | .commit.message | split("\n")[0]')"
             export PR_COMMIT_SUBJECTS
             ;;
+          git)
+            # All of them, so the script has no first page to speak of.
+            PR_COMMITS=''
+            PR_COMMIT_SUBJECTS="$(git log --no-merges --format=%s "origin/${BASE_REF}..HEAD")"
+            export PR_COMMIT_SUBJECTS
+            ;;
           false) ;;
           *)
-            echo "::error::check-commits must be 'true' or 'false', got '${CHECK_COMMITS}'."
+            echo "::error::check-commits must be 'true', 'git' or 'false', got '${CHECK_COMMITS}'."
             exit 1
             ;;
         esac
