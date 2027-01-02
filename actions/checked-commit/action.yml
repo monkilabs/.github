@@ -5,9 +5,9 @@
 # makes the same steps in CI a formality, and on a private repository each of
 # them is paid for. CI cannot know whether the hook ran: `git push --no-verify`
 # skips it, a bot never has it. So the hook says so. When its checks pass on a
-# clean checkout it points `refs/checked/<branch>` at the commit it checked
-# (record-pass.sh, beside this file), and this action compares that commit
-# with the pull request's.
+# clean checkout, with the packages the lockfile names, it points
+# `refs/checked/<branch>` at the commit it checked (record-pass.sh, beside this
+# file), and this action compares that commit with the pull request's.
 #
 # ONLY THAT COMMIT COUNTS. A later push moves the branch and not the note, so
 # it is checked in full unless the hook passes again. No note, a note for

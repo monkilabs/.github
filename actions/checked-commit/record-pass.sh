@@ -31,12 +31,37 @@ read_pushed_refs() {
   return 0
 }
 
+# The checks ran with what is in node_modules; the runner installs what the
+# lockfile says. After a pull without `npm ci` those are two sets of packages,
+# and a pass with the old one proves nothing about the commit. npm keeps its own
+# record of what it installed, so nothing is installed or downloaded to compare.
+# A package that is optional may be missing: it is for another platform.
+packages_match_lockfile() {
+  [ -f package-lock.json ] || return 0
+  node -e '
+    const { readFileSync } = require("node:fs");
+    const read = (file) => JSON.parse(readFileSync(file, "utf8")).packages;
+    const locked = read("package-lock.json"), installed = read("node_modules/.package-lock.json");
+    const same = ([at, want]) => {
+      if (!at.includes("node_modules/") || want.link) return true;
+      const got = installed[at];
+      return got ? got.version === want.version && got.integrity === want.integrity : want.optional === true;
+    };
+    const known = (at) => !at.includes("node_modules/") || at in locked;
+    process.exit(Object.entries(locked).every(same) && Object.keys(installed).every(known) ? 0 : 1);
+  ' 2>/dev/null
+}
+
 record_pass() {
   local remote="$1" branch refs ref
   [ -n "$CHECKED_BRANCHES" ] || return 0
   # The checks read the files on disk, so these must still be the commit's.
   if [ -z "$CHECKED_CLEAN" ] || [ "$(git rev-parse HEAD)" != "$CHECKED_COMMIT" ] || [ -n "$(git status --porcelain)" ]; then
     echo "pre-push: the files are not exactly the commit's, so CI runs these checks again."
+    return 0
+  fi
+  if ! packages_match_lockfile; then
+    echo "pre-push: node_modules is not what package-lock.json says, so CI runs these checks again. To save that, run npm ci."
     return 0
   fi
   refs=()

@@ -130,6 +130,49 @@ describe("checked-commit: the hook's half", () => {
     }
   });
 
+  /** Commits a lockfile and writes npm's own record of what is installed, which Git ignores. */
+  function withPackages(r: ReturnType<typeof repository>, locked: object, installed?: object) {
+    writeFileSync(path.join(r.clone, '.gitignore'), 'node_modules/\n');
+    writeFileSync(path.join(r.clone, 'package-lock.json'), JSON.stringify({ packages: { '': { name: 'app' }, 'packages/ui': { version: '0.0.1' }, ...locked } }));
+    if (installed) {
+      mkdirSync(path.join(r.clone, 'node_modules'));
+      writeFileSync(path.join(r.clone, 'node_modules/.package-lock.json'), JSON.stringify({ packages: installed }));
+    }
+    return r.commit('a');
+  }
+  const LEFT = { version: '1.3.0', integrity: 'sha512-left' };
+
+  it('notes the commit when the installed packages are the lockfile\'s', () => {
+    const r = repository();
+    const link = { resolved: 'packages/ui', link: true };
+    const sha = withPackages(
+      r,
+      // One for another platform is never installed here, and a workspace is a link.
+      { 'node_modules/left': LEFT, 'node_modules/only-linux': { version: '1.0.0', optional: true }, 'node_modules/ui': link },
+      { 'node_modules/left': LEFT, 'node_modules/ui': link },
+    );
+    assert.equal(r.push('fix/one').status, 0);
+    assert.deepEqual(r.notes(), { 'fix/one': sha });
+  });
+
+  it('notes nothing when the checks ran with other packages than the lockfile\'s', () => {
+    const cases: [string, object | undefined][] = [
+      ['an older version', { 'node_modules/left': { version: '1.2.9', integrity: 'sha512-old' } }],
+      ['the same version, other content', { 'node_modules/left': { ...LEFT, integrity: 'sha512-other' } }],
+      ['one is missing', {}],
+      ['one too many', { 'node_modules/left': LEFT, 'node_modules/gone': { version: '1.0.0' } }],
+      ['nothing is installed', undefined],
+    ];
+    for (const [name, installed] of cases) {
+      const r = repository();
+      withPackages(r, { 'node_modules/left': LEFT }, installed);
+      const pushed = r.push('fix/one');
+      assert.equal(pushed.status, 0, `${name}: ${pushed.stderr}`);
+      assert.deepEqual(r.notes(), {}, name);
+      assert.match(`${pushed.stdout}${pushed.stderr}`, /run npm ci/, name);
+    }
+  });
+
   it('notes nothing for a push that skips the hook, or for a commit that is not checked out', () => {
     const r = repository();
     r.commit('a');

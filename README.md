@@ -520,9 +520,9 @@ commit, so that a paid job need not run them again. The header of its
 `action.yml` has the reasoning and the limits.
 
 Two halves. The hook's is `actions/checked-commit/record-pass.sh`, copied beside
-the hook. When every check passed and the checkout is clean, it points
-`refs/checked/<branch>` at the commit, and it removes the notes of branches that
-are gone:
+the hook. When every check passed, the checkout is clean and `node_modules` holds
+what `package-lock.json` says, it points `refs/checked/<branch>` at the commit,
+and it removes the notes of branches that are gone:
 
 ```bash
 . "$(dirname "$0")/record-pass.sh"
